@@ -24,9 +24,10 @@
 - 框架稳定前，docs 只保留 `60.changelog/ChangeLog4.x.md` 和 `70.roadmap/roadmap.md`，不新增长篇设计、计划或使用文档。
 - 各模块 `README.md` 简述职责、入口和关键边界；具体行为以实现和有效测试为准。AGENTS 只保留执行摘要与项目专有约束，不复制模块说明。
 - `isass-nocode-generator` 负责生成 model、Criteria、mapper 及契约约定。应修改 `isass-nocode-generator/src/main/resources/templates/` 下的模板并重新生成使用方；不要把手工维护生成产物作为长期修复方案。
-- 业务实体关系以 Java `EntityRelationDefinition` 清单为唯一手写来源，声明在哪个实体即仅生成该实体的关联属性，不隐式生成另一端；生成器输出类型化成员及共享关系元数据（含固定条件），不提供可写/只读开关。声明与升级见模块 README，不再从 DDL 关联标记生成关系。嵌套增改删独立授权并经过生命周期，同一事务失败回滚。
+- 动态查询显式传资源、连接键、别名与基数，不维护全局关联目录。实体只生成一个非持久化关联容器；嵌套写入由实际请求及 NoCode 生命周期决定，目标独立授权。
 - 实体领域归属、枚举、Java 类型覆盖和租户隔离开关由 `EntityModelDefinition` / `EntityFieldDefinition` 声明；DDL 保留物理结构与可读说明，不再解析表备注中的领域元数据。两类声明各司其职，不扩展关系类承担模型配置。
 - 面向应用的字段和 Criteria 使用 Java camelCase 属性及 lambda 引用。数据库列名属于 ORM 的职责范围；只有自动属性到列的映射确实存在歧义时，才添加显式元数据。
+- 对外解释已落库的业务名词时用核实过的 `表名.字段名`，内嵌 JSON 同时给路径；仅存在于程序或接口时注明类、方法或接口属性，不猜物理列。不改变 Java 或 HTTP 的命名规则。
 - NoCode 支持高级响应投影、关联查询与关联写入。其公开 Query 参数应保持 camelCase，新增行为简要更新所属模块 README。
 - 单字段清空使用 NullValueMode.WRITE_PRESENT_NULL，只处理明确提交的业务属性，省略字段不变；保留 WRITE_NULL 的全字段语义及授权限制。生成 setter/JSON 绑定的 presentProperties 是存在性事实，不以 null 推断字段已提交。
 - 共享 Redis key 使用 `<microservice>:<domain>:<feature>[:<id>]`。避免使用框架全局 key 前缀，也不要清理无关 key。

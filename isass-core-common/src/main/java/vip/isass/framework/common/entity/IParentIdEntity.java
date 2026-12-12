@@ -37,15 +37,6 @@ public interface IParentIdEntity<PK extends Serializable, E extends IParentIdEnt
 
     void setChildren(List<E> children);
 
-    @Override
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    default List<EntityAssociation> associations() {
-        Class<? extends IEntity<?>> type = (Class) getClass();
-        return List.of(
-                EntityAssociation.one("parent", type, "parentId", "id", false),
-                EntityAssociation.many("children", type, "id", "parentId", false));
-    }
-
     /**
      * 标记为顶级实体
      *

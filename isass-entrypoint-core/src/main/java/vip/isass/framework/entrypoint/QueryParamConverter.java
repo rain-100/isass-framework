@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 package vip.isass.framework.entrypoint;
 
+import tools.jackson.databind.JsonNode;
+
 import java.lang.reflect.Type;
 import java.util.List;
 import java.util.Map;
@@ -10,6 +12,9 @@ public interface QueryParamConverter {
     boolean supports(Type parameterType);
     Map<String, String> toQueryParams(Object value, Type parameterType);
     Object fromQueryParams(Map<String, String> params, Type parameterType);
+
+    /** Restores response projections whose Java types are determined by the original typed query. */
+    default void restoreResponse(Object query, Object result, JsonNode wire) { }
 
     static QueryParamConverter select(List<QueryParamConverter> converters, Type type) {
         QueryParamConverter selected = null;

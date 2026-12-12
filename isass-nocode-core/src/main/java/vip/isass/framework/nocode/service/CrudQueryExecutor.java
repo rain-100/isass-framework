@@ -57,6 +57,13 @@ public final class CrudQueryExecutor {
                     & IPageCriteria<E, C> & IOrderByCriteria<E, C>> CrudQueryResult<E, PK> query(
             ILocalCrudService<E, C, PK> service,
             CrudQueryReq<C, PK> request) {
+        return query(service, request, null);
+    }
+
+    private <PK extends Serializable, E extends IEntity<E>,
+            C extends ICriteria<E, C> & IUpdateCriteria<C>
+                    & IPageCriteria<E, C> & IOrderByCriteria<E, C>> CrudQueryResult<E, PK> query(
+            ILocalCrudService<E, C, PK> service, CrudQueryReq<C, PK> request, String associationKey) {
         if (service == null) {
             throw new IllegalArgumentException("service 不能为空");
         }
@@ -64,35 +71,76 @@ public final class CrudQueryExecutor {
             throw new IllegalArgumentException("request 不能为空");
         }
         C criteria = request.criteria() == null ? service.newCriteria() : request.criteria();
+        DynamicAssociationQuery.requireScopedJoins(criteria);
         if (request.queryType() == CrudQueryType.CURSOR_PAGE || request.queryType() == CrudQueryType.TREE) {
             CrudIdSupport.requireIdEntity(service, request.queryType().name());
         }
         CrudQueryReq<C, PK> normalized = new CrudQueryReq<>(
                 request.queryType(), criteria, request.cursorId(), request.pageSize());
 
+        if (associations == null && criteria instanceof IRelatedQueryCriteria<?, ?> related
+                && !related.getLoadRelated().isEmpty()) {
+            throw new IllegalStateException("loadRelated 缺少目标 NoCode 查询执行器");
+        }
+        DynamicAssociationQuery.Plan dynamic = associations == null ? DynamicAssociationQuery.Plan.EMPTY
+                : associations.prepareDynamic(service, criteria);
         Set<Object> active = ACTIVE_SERVICES.get();
+        if (!dynamic.empty() && (request.queryType() != CrudQueryType.PAGE && request.queryType() != CrudQueryType.CURSOR_PAGE
+                || !active.isEmpty())) {
+            if (active.isEmpty()) ACTIVE_SERVICES.remove();
+            throw new IllegalArgumentException("动态关联仅支持顶层 page 或 cursorPage 查询");
+        }
+        DynamicAssociationQuery.Prefilter prefilter = null;
+        if (!dynamic.empty()) {
+            // A same-service target must finish its own full lifecycle before the source opens.
+            ACTIVE_SERVICES.remove();
+            prefilter = dynamic.prefilter(this::pageAssociationTarget);
+            active = ACTIVE_SERVICES.get();
+        }
         if (!active.add(service)) {
+            if (associationKey != null) throw new IllegalStateException("动态关联目标不能复用已有生命周期");
             return execute(service, normalized);
         }
+        DynamicAssociationQuery.Fields supplemental = DynamicAssociationQuery.Fields.EMPTY;
+        CrudQueryResult<E, PK> result;
         try {
             CrudQueryLifecycleContext<E, C, PK> context = new CrudQueryLifecycleContext<>(service, normalized);
             List<CrudQueryLifecycleListener> supported = listeners.stream()
                     .filter(listener -> listener.supports(context)).toList();
             try {
                 supported.forEach(listener -> listener.beforeQuery(context));
+                if (associationKey != null) DynamicAssociationQuery.requireQueryable(context.entityClass(), associationKey);
+                if (!dynamic.empty()) {
+                    supplemental = dynamic.project(criteria, context.entityClass());
+                    prefilter.restrictions().forEach(context::addReadRestriction);
+                }
                 try (var ignored = TrustedReadContext.open(criteria, context.readRestrictions())) {
                     context.setResult(execute(service, context.request()));
                     supported.forEach(listener -> listener.afterQuery(context));
-                    return context.result();
+                    result = context.result();
                 }
             } catch (RuntimeException | Error error) {
                 notifyFailure(supported, context, error);
                 throw error;
             }
         } finally {
+            supplemental.restore();
             active.remove(service);
             if (active.isEmpty()) ACTIVE_SERVICES.remove();
         }
+        if (!dynamic.empty()) {
+            // The master query has closed its lifecycle, including inherited row/field scopes.
+            // Each target (even this same service) now starts an independent, normal query lifecycle.
+            dynamic.populate(result.records(), prefilter, this::pageAssociationTarget);
+            result.records().forEach(supplemental::hide);
+        }
+        return result;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private Page<?> pageAssociationTarget(ILocalCrudService<?, ?, ?> service, ICriteria<?, ?> criteria, String key) {
+        CrudQueryReq request = CrudQueryReq.page(criteria);
+        return query((ILocalCrudService) service, request, key).page();
     }
 
     private <PK extends Serializable, E extends IEntity<E>,
@@ -100,10 +148,6 @@ public final class CrudQueryExecutor {
                     & IPageCriteria<E, C> & IOrderByCriteria<E, C>> CrudQueryResult<E, PK> execute(
             ILocalCrudService<E, C, PK> service,
             CrudQueryReq<C, PK> request) {
-        if (associations != null && request.queryType() != CrudQueryType.COUNT
-                && request.queryType() != CrudQueryType.EXISTS) {
-            associations.prepare(request.criteria());
-        }
         return switch (request.queryType()) {
             case PAGE -> CrudQueryResult.page(page(service, request.criteria()));
             case CURSOR_PAGE -> CrudQueryResult.cursorPage(
@@ -132,9 +176,6 @@ public final class CrudQueryExecutor {
             returnFields.addReturnField("parentId");
         }
         List<E> records = service.getRepository().findByCriteria(criteria);
-        if (associations != null) {
-            associations.populate(records, criteria);
-        }
         return assembleTree(records);
     }
 
@@ -169,11 +210,7 @@ public final class CrudQueryExecutor {
             C extends ICriteria<E, C> & IUpdateCriteria<C>
                     & IPageCriteria<E, C> & IOrderByCriteria<E, C>> Page<E> page(
             ILocalCrudService<E, C, PK> service, C criteria) {
-        Page<E> page = service.getRepository().findPageByCriteria(criteria);
-        if (associations != null) {
-            associations.populate(page.getRecords(), criteria);
-        }
-        return page;
+        return service.getRepository().findPageByCriteria(criteria);
     }
 
     private <PK extends Serializable, E extends IEntity<E>,

@@ -15,13 +15,16 @@ import vip.isass.framework.common.exception.AbsentException;
 import vip.isass.framework.common.criteria.ICriteria;
 import vip.isass.framework.common.criteria.CriteriaMetadata;
 import vip.isass.framework.common.criteria.IUpdateCriteria;
+import vip.isass.framework.common.criteria.IRelatedQueryCriteria;
 import vip.isass.framework.common.criteria.WhereCondition;
 import vip.isass.framework.common.criteria.impl.type.Condition;
+import vip.isass.framework.common.criteria.impl.type.FullTypeCriteria;
 import vip.isass.framework.common.criteria.type.IOrderByCriteria;
 import vip.isass.framework.common.criteria.type.IPageCriteria;
 import vip.isass.framework.common.criteria.type.IReturnFieldCriteria;
 import vip.isass.framework.common.criteria.type.IWhereConditionCriteria;
 import vip.isass.framework.common.entity.IEntity;
+import vip.isass.framework.common.entity.IVersionEntity;
 import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.nocode.entity.SuperCudReq;
 import vip.isass.framework.nocode.entity.SuperCudResult;
@@ -110,8 +113,14 @@ public class CrudWriteExecutor {
                     for (E entity : request.updateEntities()) {
                         C criteria = effectiveUpdateCriteria(service, request.updateCriteria(), entity);
                         PK rootId = validateAndResolveRelatedUpdateRootId(entity, criteria);
-                        if (rootId != null && repositoryLock(service, rootId) == null) {
-                            throw new AbsentException("关联更新的主实体不存在: " + rootId);
+                        if (rootId != null) {
+                            Object locked = repositoryLock(service, rootId);
+                            if (locked == null) throw new AbsentException("关联更新的主实体不存在: " + rootId);
+                            if (entity instanceof IVersionEntity<?> requestVersion && requestVersion.getVersion() != null
+                                    && locked instanceof IVersionEntity<?> storedVersion
+                                    && !Objects.equals(requestVersion.getVersion(), storedVersion.getVersion())) {
+                                throw new IllegalArgumentException("关联更新的主实体版本已变化: " + rootId);
+                            }
                         }
                         associations.authorizeGraph(entity, criteria, false, rootId);
                     }
@@ -354,22 +363,28 @@ public class CrudWriteExecutor {
         if (!request.deleteIds().isEmpty()) {
             CrudIdSupport.requireIdEntity(service, "deleteIds");
         }
+        request.addEntities().forEach(entity -> prepareAssociations(entity, true));
         for (E entity : request.updateEntities()) {
+            prepareAssociations(entity, false);
             C effective = effectiveUpdateCriteria(service, request.updateCriteria(), entity);
             validateAndResolveRelatedUpdateRootId(entity, effective);
         }
-        if (associations != null && associations.active()) {
-            request.addEntities().forEach(entity -> associations.validateSaveCapabilities(entity, true));
-            request.updateEntities().forEach(entity -> associations.validateSaveCapabilities(entity, false));
-        }
         if (!request.deleteCriteria().isEmpty() && !CrudIdSupport.supportsId(service)
-                && CriteriaMetadata.associations(CrudServiceTypeResolver.resolveEntityClass(service.getClass()))
-                .stream().anyMatch(EntityAssociation::cascadeDelete)) {
+                && associations != null && associations.hasCascade(CrudServiceTypeResolver.resolveEntityClass(service.getClass()))) {
             throw new UnsupportedOperationException("级联删除要求主实体实现 IIdEntity");
         }
     }
 
+    private void prepareAssociations(IEntity<?> entity, boolean creating) {
+        if (associations != null && associations.active()) {
+            associations.validateSaveCapabilities(entity, creating);
+        } else if (entity.relatedData().aliases().stream().anyMatch(entity::isPropertyPresent)) {
+            throw new IllegalArgumentException("当前 NoCode 执行器不支持嵌套写入");
+        }
+    }
+
     private void validateWriteOptions(Object criteria) {
+        rejectDynamicReadQuery(criteria, Collections.newSetFromMap(new IdentityHashMap<>()));
         if (criteria instanceof IOrderByCriteria<?, ?> order && order.getOrderBy() != null
                 && !order.getOrderBy().isBlank()) {
             throw new IllegalArgumentException("更新/删除不支持 orderBy");
@@ -379,6 +394,35 @@ public class CrudWriteExecutor {
                 || !Objects.equals(page.getPageSize(), IPageCriteria.DEFAULT_PAGE_SIZE)
                 || !Objects.equals(page.getSearchCountFlag(), IPageCriteria.DEFAULT_SEARCH_COUNT_FLAG))) {
             throw new IllegalArgumentException("更新/删除不支持分页和 count 选项");
+        }
+    }
+
+    private void rejectDynamicReadQuery(Object criteria, Set<Object> visited) {
+        if (criteria == null || !visited.add(criteria)) return;
+        if (criteria instanceof IRelatedQueryCriteria<?, ?> related) {
+            if (related.getLoadRelated().stream().anyMatch(value -> value.getTargetResource() != null
+                    || value.getKind() != null || Boolean.TRUE.equals(value.getFilterRootFlag()))) {
+                throw new IllegalArgumentException("动态关联条件只用于读取，不能作为更新或删除条件");
+            }
+            related.getJoinConditions().forEach(join -> {
+                if (join.getTargetResource() != null || join.getResultKind() != null
+                        || Boolean.TRUE.equals(join.getFilterOnlyFlag())) {
+                    throw new IllegalArgumentException("动态 JOIN 选项只用于读取");
+                }
+                rejectDynamicReadQuery(join, visited);
+            });
+        }
+        if (criteria instanceof IWhereConditionCriteria<?, ?> where) {
+            where.getWhereConditions().forEach(node -> rejectDynamicReadQuery(node, visited));
+        }
+        if (criteria instanceof FullTypeCriteria<?, ?> full) {
+            rejectDynamicReadQuery(full.getFromCriteria(), visited);
+        }
+        if (criteria instanceof WhereCondition condition) {
+            rejectDynamicReadQuery(condition.getTargetCriteria(), visited);
+            if (condition.getChildren() != null) {
+                condition.getChildren().forEach(node -> rejectDynamicReadQuery(node, visited));
+            }
         }
     }
 
@@ -490,9 +534,10 @@ public class CrudWriteExecutor {
                     & IPageCriteria<E, C> & IOrderByCriteria<E, C>> PK validateAndResolveRelatedUpdateRootId(
             E entity, C criteria) {
         boolean submittedRelation = false;
-        for (EntityAssociation association : entity.associations()) {
-            if (entity.isPropertyPresent(association.property())
-                    && propertyValue(entity, association.property(), "关联属性") != null) {
+        if (associations == null) return null;
+        for (EntityAssociation association : associations.writeAssociations(entity.getClass())) {
+            if (!association.nestedWrite()) continue;
+            if (AssociationSupport.submittedValue(entity, association.property()) != null) {
                 submittedRelation = true;
                 break;
             }
@@ -524,11 +569,8 @@ public class CrudWriteExecutor {
         return (PK) rootId;
     }
 
-    public static boolean onlySubmittedAssociation(IEntity<?> entity) {
-        Set<String> relations = entity.associations().stream().map(EntityAssociation::property)
-                .collect(Collectors.toSet());
-        if (relations.isEmpty() || entity.presentProperties().stream().noneMatch(relations::contains)) return false;
-        return entity.presentProperties().stream().allMatch(property -> "id".equals(property) || relations.contains(property));
+    private boolean onlySubmittedAssociation(IEntity<?> entity) {
+        return associations != null && associations.onlySubmittedAssociation(entity);
     }
 
     private Object repositoryLock(ILocalCrudService<?, ?, ?> service, Serializable id) {

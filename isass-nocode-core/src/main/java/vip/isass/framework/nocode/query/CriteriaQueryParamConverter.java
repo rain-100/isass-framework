@@ -7,6 +7,7 @@ import tools.jackson.databind.JsonNode;
 import vip.isass.framework.common.support.JsonUtil;
 import vip.isass.framework.common.criteria.CriteriaEntityTypes;
 import vip.isass.framework.common.criteria.ICriteria;
+import vip.isass.framework.common.criteria.IRelatedQueryCriteria;
 import vip.isass.framework.entrypoint.QueryParamConverter;
 
 import java.lang.reflect.Method;
@@ -83,6 +84,13 @@ public final class CriteriaQueryParamConverter implements QueryParamConverter {
             }
         });
         return JsonUtil.convertValue(values, type);
+    }
+
+    @Override
+    public void restoreResponse(Object query, Object result, JsonNode wire) {
+        if (query instanceof IRelatedQueryCriteria<?, ?> related) {
+            RelatedResponse.restore(related, result, wire);
+        }
     }
 
     private static void rejectRemoved(String name) {

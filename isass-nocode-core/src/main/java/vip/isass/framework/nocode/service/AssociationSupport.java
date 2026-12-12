@@ -4,6 +4,7 @@ package vip.isass.framework.nocode.service;
 
 import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IEntity;
+import vip.isass.framework.common.criteria.CriteriaMetadata;
 import vip.isass.framework.common.support.JsonUtil;
 
 import java.beans.IntrospectionException;
@@ -36,6 +37,14 @@ final class AssociationSupport {
     private AssociationSupport() {
     }
 
+    static Object submittedValue(IEntity<?> entity, String property) {
+        if (!entity.isPropertyPresent(property)) return null;
+        if (entity.relatedData().has(property)) return entity.relatedData().value(property);
+        // Structural/handwritten properties still use their normal bean contract.
+        if (CriteriaMetadata.field(entity.getClass(), property) == null) return null;
+        return read(entity, property);
+    }
+
     static Map<String, Object> fixedValues(EntityAssociation association) {
         Map<String, Object> result = new LinkedHashMap<>();
         association.fixedValues().forEach((field, value) -> result.put(field,
@@ -43,15 +52,15 @@ final class AssociationSupport {
         return result;
     }
 
-    static void constrain(IEntity<?> target, EntityAssociation association, Object sourceKey) {
+    static void constrain(IEntity<?> target, EntityAssociation association, Object sourceKey, boolean fill) {
         Map<String, Object> required = new LinkedHashMap<>(fixedValues(association));
         required.put(association.targetField(), convert(target.getClass(), association.targetField(), sourceKey));
         required.forEach((field, value) -> {
             Object submitted = read(target, field);
-            if (submitted != null && !Objects.equals(submitted, value)) {
+            if ((submitted != null || target.isPropertyPresent(field)) && !Objects.equals(submitted, value)) {
                 throw new IllegalArgumentException("关联对象不能改变归属或固定条件: " + field);
             }
-            write(target, field, value);
+            if (fill) write(target, field, value);
         });
     }
 

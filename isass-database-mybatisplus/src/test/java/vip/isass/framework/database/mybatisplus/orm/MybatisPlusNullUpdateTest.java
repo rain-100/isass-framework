@@ -21,7 +21,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import vip.isass.framework.common.criteria.NullValueMode;
 import vip.isass.framework.common.criteria.impl.type.FullTypeCriteria;
+import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IIdEntity;
+import vip.isass.framework.common.entity.RelatedData;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -117,6 +121,26 @@ class MybatisPlusNullUpdateTest {
 
     @Test
     @SuppressWarnings({"unchecked", "rawtypes"})
+    void onlyExplicitlySubmittedAssociationsSuppressAFullNullRootUpdate() {
+        var rejected = new ProbeRepository();
+        Probe submitted = new Probe();
+        submitted.submitRelated("children", List.of());
+        assertThrows(IllegalArgumentException.class, () -> rejected.updateCountByCriteria(
+                submitted, criteria(NullValueMode.WRITE_NULL)));
+        verifyNoInteractions(rejected.base());
+
+        var repository = new ProbeRepository();
+        Probe loaded = new Probe();
+        loaded.relatedData().put("children", Probe.class, EntityAssociation.Kind.MANY, List.of());
+        when(repository.base().update(any(Probe.class), any(Wrapper.class))).thenReturn(1);
+        assertEquals(1, repository.updateCountByCriteria(loaded, criteria(NullValueMode.WRITE_NULL)));
+        var wrapper = ArgumentCaptor.forClass((Class<Wrapper<Probe>>) (Class) Wrapper.class);
+        verify(repository.base()).update(any(Probe.class), wrapper.capture());
+        assertFalse(((UpdateWrapper<Probe>) wrapper.getValue()).getSqlSet().contains("RELATED_DATA"));
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
     void joinUpdatesAlsoClearOnlyExplicitNullProperties() {
         var repository = new ProbeRepository();
         Probe submitted = new Probe();
@@ -140,6 +164,7 @@ class MybatisPlusNullUpdateTest {
     @Setter
     @TableName("explicit_null_probe")
     static class Probe implements IIdEntity<Long, Probe> {
+        private final transient RelatedData relationCarrier = new RelatedData();
         @TableId("ID")
         private Long id;
         @TableField("LABEL")
@@ -154,6 +179,11 @@ class MybatisPlusNullUpdateTest {
         private Integer version;
         @TableLogic
         private Integer deleteFlag;
+
+        @Override
+        public RelatedData relatedData() {
+            return relationCarrier;
+        }
 
         @Override
         public Probe randomEntity() {

@@ -9,7 +9,9 @@ import org.junit.jupiter.api.io.TempDir;
 import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IEntity;
 import vip.isass.framework.common.entity.IIdEntity;
+import vip.isass.framework.common.entity.RelatedData;
 import vip.isass.framework.common.support.JsonUtil;
+import vip.isass.framework.entrypoint.PropertyPresenceBinder;
 import vip.isass.framework.nocode.generator.association.EntityRelationDefinition;
 import vip.isass.framework.nocode.generator.model.EntityFieldDefinition;
 
@@ -19,13 +21,13 @@ import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 import java.io.StringWriter;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,7 +44,7 @@ class EntityAssociationTemplateTest {
     Path temporaryDirectory;
 
     @Test
-    void generatedMembersSettersAndBuildersPreserveDeclaredTypesAndJsonOrder() throws Exception {
+    void generatedEntitiesUseOneTransientRelationCarrierAndPreserveJsonOrder() throws Exception {
         String workSource = render("Work", List.of(
                 EntityRelationDefinition.list("Work", "storyboardShots", "StoryboardShot", "id", "workId"),
                 EntityRelationDefinition.many("Work", "aiTasks", "AiTask", "id", "workId"),
@@ -56,46 +58,50 @@ class EntityAssociationTemplateTest {
 
         try (URLClassLoader loader = compile(sources)) {
             Class<?> workType = loader.loadClass(GENERATED_PACKAGE + ".Work");
-            assertThat(workType.getDeclaredField("storyboardShots").getType()).isEqualTo(List.class);
-            assertThat(workType.getDeclaredField("storyboardShots").getGenericType().getTypeName())
-                    .isEqualTo("java.util.List<" + GENERATED_PACKAGE + ".StoryboardShot>");
-            assertThat(workType.getMethod("getStoryboardShots").getReturnType()).isEqualTo(List.class);
-            assertThat(workType.getMethod("setStoryboardShots", List.class)).isNotNull();
-            assertThat(workType.getDeclaredField("aiTasks").getType()).isEqualTo(Collection.class);
-            assertThat(workType.getMethod("setAiTasks", Collection.class)).isNotNull();
-            assertThat(workType.getDeclaredField("projectRule").getType().getSimpleName()).isEqualTo("ProjectRule");
+            assertThatThrownBy(() -> workType.getDeclaredField("storyboardShots")).isInstanceOf(NoSuchFieldException.class);
+            assertThatThrownBy(() -> workType.getDeclaredField("aiTasks")).isInstanceOf(NoSuchFieldException.class);
+            assertThatThrownBy(() -> workType.getMethod("getStoryboardShots")).isInstanceOf(NoSuchMethodException.class);
+            assertThatThrownBy(() -> workType.getMethod("setStoryboardShots", List.class)).isInstanceOf(NoSuchMethodException.class);
+            assertThatThrownBy(() -> workType.getMethod("associations")).isInstanceOf(NoSuchMethodException.class);
+            assertThatThrownBy(() -> workType.getDeclaredField("queryRelatedValues")).isInstanceOf(NoSuchFieldException.class);
+            assertThatThrownBy(() -> workType.getDeclaredField("submittedRelatedInputs")).isInstanceOf(NoSuchFieldException.class);
+            var carrier = workType.getDeclaredField("relatedData");
+            assertThat(carrier.getType()).isEqualTo(RelatedData.class);
+            assertThat(Modifier.isTransient(carrier.getModifiers())).isTrue();
             Object builder = workType.getMethod("builder").invoke(null);
-            assertThat(builder.getClass().getMethod("storyboardShots", List.class)).isNotNull();
-            assertThat(builder.getClass().getMethod("aiTasks", Collection.class)).isNotNull();
+            assertThatThrownBy(() -> builder.getClass().getMethod("storyboardShots", List.class))
+                    .isInstanceOf(NoSuchMethodException.class);
 
-            Object work = JsonUtil.readValue("""
+            String body = """
                     {"id":1,"storyboardShots":[{"id":20},{"id":10}],
                      "aiTasks":[{"id":30}],"projectRule":{"id":40}}
-                    """, workType);
-            Object restored = JsonUtil.readValue(JsonUtil.writeValue(work), workType);
-            List<?> shots = (List<?>) workType.getMethod("getStoryboardShots").invoke(restored);
+                    """;
+            var work = (IEntity<?>) JsonUtil.readValue(body, workType);
+            PropertyPresenceBinder.bind(work, JsonUtil.readValue(body, Object.class));
+            assertThat(work.relatedData().unbound()).containsKeys("storyboardShots", "projectRule", "aiTasks");
+            assertThat(work.isPropertyPresent("storyboardShots")).isTrue();
+            @SuppressWarnings("unchecked")
+            Class<? extends IEntity<?>> shotType = (Class<? extends IEntity<?>>) loader.loadClass(GENERATED_PACKAGE + ".StoryboardShot");
+            var association = EntityAssociation.many("storyboardShots", shotType, "id", "workId").writable();
+            PropertyPresenceBinder.claimAssociation(work, association);
+            List<?> shots = (List<?>) work.relatedData().value("storyboardShots");
             assertThat(shots.stream().map(shot -> Long.class.cast(((IIdEntity<?, ?>) shot).getId())).toList())
                     .containsExactly(20L, 10L);
-            assertThat(workType.getMethod("getAiTasks").invoke(restored)).isInstanceOf(Collection.class);
-            EntityAssociation association = ((IEntity<?>) restored).associations().stream()
-                    .filter(candidate -> candidate.property().equals("storyboardShots")).findFirst().orElseThrow();
-            assertThat(association.kind()).isEqualTo(EntityAssociation.Kind.MANY);
-            assertThat(association.localField()).isEqualTo("id");
-            assertThat(association.targetField()).isEqualTo("workId");
+            assertThat(JsonUtil.readTree(JsonUtil.writeValue(work)).path("storyboardShots").path(0).path("id").asLong())
+                    .isEqualTo(20);
+            assertThat(JsonUtil.writeValue(work)).doesNotContain("aiTasks", "relatedData");
             assertThat(loader.loadClass(GENERATED_PACKAGE + ".TreeNode").getDeclaredField("children").getType())
                     .isEqualTo(List.class);
         }
     }
 
     @Test
-    void listOnlyRelationsDoNotImportOrGenerateCollectionMembers() throws Exception {
+    void legacyRelationGeneratorInputsDoNotChangeEntitySource() throws Exception {
         String source = render("Work", List.of(EntityRelationDefinition.list(
                 "Work", "storyboardShots", "StoryboardShot", "id", "workId")), false);
 
-        assertThat(source).contains("private List<StoryboardShot> storyboardShots;",
-                        "setStoryboardShots(List<StoryboardShot> storyboardShots)")
-                .doesNotContain("import java.util.Collection;", "Collection<StoryboardShot>");
-        assertThat(source.lines().filter(line -> line.equals("import java.util.List;")).count()).isEqualTo(1);
+        assertThat(source).isEqualTo(render("Work", List.of(), false))
+                .doesNotContain("EntityAssociation", "storyboardShots", "import java.util.List;");
     }
 
     private String render(String entity, List<EntityRelationDefinition> definitions, boolean tree) throws Exception {

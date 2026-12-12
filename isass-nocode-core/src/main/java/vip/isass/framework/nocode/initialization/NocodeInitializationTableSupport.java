@@ -5,8 +5,7 @@ package vip.isass.framework.nocode.initialization;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.beans.BeanUtils;
-import vip.isass.framework.common.entity.EntityAssociation;
-import vip.isass.framework.common.entity.IEntity;
+import vip.isass.framework.common.entity.IParentIdEntity;
 import vip.isass.framework.common.support.JsonUtil;
 import vip.isass.framework.entrypoint.annotation.ApiDoc;
 
@@ -18,7 +17,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /** Shared field metadata and lossless cell values for Excel and CSV initialization. */
 final class NocodeInitializationTableSupport {
@@ -33,9 +31,8 @@ final class NocodeInitializationTableSupport {
         if (entityType == null) {
             return Map.of();
         }
-        var entity = (IEntity<?>) JsonUtil.convertValue(Map.of(), entityType);
-        Set<String> associations = entity.associations().stream()
-                .map(EntityAssociation::property).collect(Collectors.toSet());
+        Set<String> associations = IParentIdEntity.class.isAssignableFrom(entityType)
+                ? Set.of("parent", "children") : Set.of();
         Map<String, Field> fields = new LinkedHashMap<>();
         for (Class<?> type = entityType; type != null && type != Object.class; type = type.getSuperclass()) {
             for (Field field : type.getDeclaredFields()) {

@@ -2,21 +2,18 @@
 
 <#include "./segment/EntityType.ftl">
 package ${cfg.entityPackageName};
-<#list associationImports as associationImport>
-import ${associationImport};
-</#list>
 <#assign modelTypeImports = []>
 <#list table.fields as field>
 <#if modelFields[field.propertyName]?? && modelFields[field.propertyName].javaType()??>
 <#list modelFields[field.propertyName].javaType()?matches(r"[a-z]\w*(?:\.[a-z]\w*)+\.[A-Z]\w*") as qualifiedType>
 <#assign simpleType = qualifiedType?keep_after_last(".")>
 <#assign collision = simpleType == entity>
-<#list associationImports + modelTypeImports as existingImport>
+<#list modelTypeImports as existingImport>
 <#if existingImport?keep_after_last(".") == simpleType && existingImport != qualifiedType>
 <#assign collision = true>
 </#if>
 </#list>
-<#if !collision && !(associationImports + modelTypeImports)?seq_contains(qualifiedType)>
+<#if !collision && !modelTypeImports?seq_contains(qualifiedType)>
 <#assign modelTypeImports = modelTypeImports + [qualifiedType]>
 import ${qualifiedType};
 </#if>
@@ -26,7 +23,7 @@ import ${qualifiedType};
 <#function javaType field>
 <#if modelFields[field.propertyName]?? && modelFields[field.propertyName].javaType()??>
     <#assign value = modelFields[field.propertyName].javaType()>
-    <#list associationImports + modelTypeImports as importedType>
+    <#list modelTypeImports as importedType>
         <#assign value = value?replace(importedType, importedType?keep_after_last("."))>
     </#list>
     <#return value>
@@ -62,7 +59,7 @@ import tools.jackson.databind.JsonNode;
 <#break>
 </#if>
 </#list>
-<#assign needsListImport = associations?has_content || isParentIdEntity>
+<#assign needsListImport = isParentIdEntity>
 <#list table.fields as field>
 <#if javaType(field)?starts_with("List<")>
 <#assign needsListImport = true>
@@ -82,6 +79,7 @@ import tools.jackson.databind.ser.std.ToStringSerializer;
 <#break>
 </#if>
 </#list>
+import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -89,10 +87,8 @@ import lombok.Setter;
 import lombok.ToString;
 import lombok.experimental.SuperBuilder;
 import vip.isass.framework.common.entity.IEntity;
+import vip.isass.framework.common.entity.RelatedData;
 import vip.isass.framework.entrypoint.annotation.ApiDoc;
-<#if associations?has_content || isParentIdEntity>
-import vip.isass.framework.common.entity.EntityAssociation;
-</#if>
 <#if isIdEntity>
 import vip.isass.framework.common.entity.IIdEntity;
 </#if>
@@ -153,11 +149,6 @@ import java.time.LocalTime;
 <#assign needsCollectionImport = true>
 </#if>
 </#list>
-<#list associations as association>
-<#if association.javaType()?starts_with("Collection<")>
-<#assign needsCollectionImport = true>
-</#if>
-</#list>
 <#if needsCollectionImport>
 import java.util.Collection;
 </#if>
@@ -210,6 +201,16 @@ public class ${entity} implements
     /** 数据库表注释，用于管理端、初始化数据和接口文档展示。 */
     public transient static final String COMMENT = "${tableDescription?j_string}";
 
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    @ToString.Exclude
+    private final transient RelatedData relatedData = new RelatedData();
+
+    @Override
+    public RelatedData relatedData() {
+        return relatedData == null ? RelatedData.empty() : relatedData;
+    }
+
 <#------------ END 定义公共字段 ------------>
 <#---------- BEGIN 定义字段 ------------>
 <#list table.fields as field>
@@ -230,18 +231,14 @@ public class ${entity} implements
 
 </#list>
 <#---------- END 定义字段 ---------->
-<#---------- BEGIN 定义关联字段 ---------->
-<#list associations as association>
-    private ${association.javaType()} ${association.property()};
-
-</#list>
+<#---------- BEGIN 树结构专用字段 ---------->
 <#if isParentIdEntity>
     private ${entity} parent;
 
     private List<${entity}> children;
 
 </#if>
-<#---------- END 定义关联字段 ---------->
+<#---------- END 树结构专用字段 ---------->
 <#---------- START 添加枚举类 ---------->
 <#list table.fields as field>
     <#if isEnum(field)>
@@ -302,13 +299,6 @@ public class ${entity} implements
     }
 
 </#list>
-<#list associations as association>
-    public void set${association.property()?cap_first}(${association.javaType()} ${association.property()}) {
-        this.${association.property()} = ${association.property()};
-        markPresentProperty("${association.property()}");
-    }
-
-</#list>
 <#if isParentIdEntity>
     public void setParent(${entity} parent) {
         this.parent = parent;
@@ -340,25 +330,6 @@ public class ${entity} implements
 </#if>
 </#if>
 <#---------- END 添加IdEntity的方法 ---------->
-<#---------- START 添加关联元数据方法 ---------->
-<#if associations?has_content || isParentIdEntity>
-    @Override
-    public List<EntityAssociation> associations() {
-        return List.of(
-<#list associations as association>
-<#-- 关联只描述结构和固定条件；嵌套操作权限由运行时授权组件校验。 -->
-                EntityAssociation.${(association.kind()?string == "MANY")?then("many", "one")}("${association.property()}", ${association.targetEntity()}.class,
-                        "${association.localKey()}", "${association.targetKey()}", ${association.cascadeDelete()?c})${association.modifiers()}<#if association_has_next || isParentIdEntity>,</#if>
-</#list>
-<#if isParentIdEntity>
-                EntityAssociation.one("parent", ${entity}.class, "parentId", "id", false),
-                EntityAssociation.many("children", ${entity}.class, "id", "parentId", ${treeCascadeDelete?c})
-</#if>
-        );
-    }
-
-</#if>
-<#---------- END 添加关联元数据方法 ---------->
 <#---------- START 添加Entity的tableName方法，避免依赖 MyBatis-Plus 注解而从 iv3Entity 接口契约中推断元数据 ---------->
     @Override
     public String tableName() {

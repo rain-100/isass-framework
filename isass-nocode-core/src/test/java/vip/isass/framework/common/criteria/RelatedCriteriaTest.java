@@ -36,12 +36,12 @@ class RelatedCriteriaTest {
         CriteriaEntityTypes.register(ItemCriteria.class);
         ItemCriteria child = new ItemCriteria().equals("name", "a&b,中文");
         ItemCriteria source = new ItemCriteria().leftJoin(Item.class, Item::getId, Item::getId)
-                .exists(child).loadRelated("items", child).setFromCriteria(new ItemCriteria().equals("id", 99L));
+                .exists(child).loadRelated(relation(child)).setFromCriteria(new ItemCriteria().equals("id", 99L));
         String json = JsonUtil.writeValue(source);
         ItemCriteria restored = JsonUtil.readValue(json, ItemCriteria.class);
         assertEquals(99L, ((ItemCriteria) restored.getFromCriteria()).getEquals("id", Long.class));
         assertSame(EmptyCriteria.of(Item.class), restored.getJoinConditions().getFirst().getTargetCriteria());
-        assertEquals("a&b,中文", ((ItemCriteria) restored.getLoadRelated().getFirst().getCriteria()).getEquals("name"));
+        assertEquals("a&b,中文", ((ItemCriteria) restored.getLoadRelated().getFirst().getCriteriaFor(Item.class)).getEquals("name"));
         assertEquals(1, restored.getWhereConditions().size());
 
         CriteriaQueryParamConverter converter = new CriteriaQueryParamConverter();
@@ -74,7 +74,7 @@ class RelatedCriteriaTest {
         source.setName("original");
         ItemCriteria target = new ItemCriteria().equals("id", new ArrayList<>(List.of(1L)));
         source.leftJoin(target, Item::getId, Item::getId);
-        source.loadRelated("items", target);
+        source.loadRelated(relation(target));
         source.setFromCriteria(new ItemCriteria().equals("name", "input"));
         source.getWhereConditions().add(new WhereCondition().setChildren(new ArrayList<>(List.of(
                 new WhereCondition("name", Condition.Compare.EQUAL, "nested")))));
@@ -145,7 +145,7 @@ class RelatedCriteriaTest {
         ItemCriteria target = new ItemCriteria();
         JoinCondition join = new JoinCondition().setTargetCriteria(target)
                 .setSourceProperty("id").setCondition(Condition.Compare.EQUAL).setTargetProperty("id");
-        RelatedCondition related = new RelatedCondition().setProperty("items").setCriteria(target);
+        RelatedCondition related = relation(target);
         List<WhereCondition> filters = new ArrayList<>();
         List<String> columns = new ArrayList<>();
         List<JoinCondition> joins = new ArrayList<>();
@@ -171,6 +171,10 @@ class RelatedCriteriaTest {
         assertTrue(snapshot.getWhereConditions().isEmpty());
         assertTrue(snapshot.getReturnFields().isEmpty());
         assertTrue(!JsonUtil.writeValue(snapshot).contains("otherItems"));
+    }
+
+    private static RelatedCondition relation(ItemCriteria target) {
+        return RelatedCondition.many("items", "example/item", target, Item::getId, Item::getId);
     }
 
     @Test

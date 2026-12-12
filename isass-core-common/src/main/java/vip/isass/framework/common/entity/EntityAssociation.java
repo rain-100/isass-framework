@@ -6,8 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Generated relationship metadata for nocode response loading.
- * This is deliberately metadata rather than an ORM annotation.
+ * Trusted NoCode lifecycle write rule; only {@link #writable()} accepts nested writes.
+ * Query result aliases do not obtain write authority from this type.
  */
 public record EntityAssociation(
         String property,
@@ -16,7 +16,8 @@ public record EntityAssociation(
         String localField,
         String targetField,
         boolean cascadeDelete,
-        Map<String, String> fixedValues
+        Map<String, String> fixedValues,
+        boolean nestedWrite
 ) {
 
     public EntityAssociation {
@@ -25,14 +26,19 @@ public record EntityAssociation(
 
     public EntityAssociation(String property, Kind kind, Class<? extends IEntity<?>> targetType,
                              String localField, String targetField, boolean cascadeDelete) {
-        this(property, kind, targetType, localField, targetField, cascadeDelete, Map.of());
+        this(property, kind, targetType, localField, targetField, cascadeDelete, Map.of(), false);
+    }
+
+    public EntityAssociation writable() {
+        return new EntityAssociation(property, kind, targetType, localField, targetField,
+                cascadeDelete, fixedValues, true);
     }
 
     public EntityAssociation where(String field, String value) {
         Map<String, String> conditions = new LinkedHashMap<>(fixedValues);
         conditions.put(field, value);
         return new EntityAssociation(property, kind, targetType, localField, targetField,
-                cascadeDelete, conditions);
+                cascadeDelete, conditions, nestedWrite);
     }
 
     public enum Kind {

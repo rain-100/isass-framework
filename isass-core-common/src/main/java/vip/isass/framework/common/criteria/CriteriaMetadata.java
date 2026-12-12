@@ -3,8 +3,6 @@ package vip.isass.framework.common.criteria;
 
 import org.springframework.core.GenericTypeResolver;
 import org.springframework.core.ResolvableType;
-import vip.isass.framework.common.entity.EntityAssociation;
-import vip.isass.framework.common.entity.IEntity;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -19,7 +17,6 @@ import java.util.Map;
 
 /**
  * 按 Class 生命周期缓存静态反射信息，不保存 Criteria 实例、条件值或 ORM 执行状态。
- * 关联定义来自实体生成的 associations()，必须与实体实例状态无关。
  */
 public final class CriteriaMetadata {
     private CriteriaMetadata() { }
@@ -130,22 +127,11 @@ public final class CriteriaMetadata {
         }
     };
 
-    private static final ClassValue<List<EntityAssociation>> ASSOCIATIONS = new ClassValue<>() {
-        @Override
-        protected List<EntityAssociation> computeValue(Class<?> type) {
-            try {
-                return List.copyOf(((IEntity<?>) constructor(type).newInstance()).associations());
-            } catch (ReflectiveOperationException exception) {
-                throw new IllegalArgumentException("无法读取实体关联元数据: " + type.getName(), exception);
-            }
-        }
-    };
-
     public static Constructor<?> constructor(Class<?> type) { return CONSTRUCTORS.get(type); }
     static List<Field> fields(Class<?> type) { return FIELDS.get(type); }
     public static Field field(Class<?> type, String property) { return FIELDS_BY_NAME.get(type).get(property); }
     static Binding binding(Class<?> type, String property) { return BINDINGS.get(type).get(property); }
     static Class<?> valueType(Class<?> type, String property) { return VALUE_TYPES.get(type).get(property); }
+    public static Class<?> propertyType(Class<?> type, String property) { return valueType(type, property); }
     public static Class<?> elementType(Class<?> type, String property) { return ELEMENT_TYPES.get(type).get(property); }
-    public static List<EntityAssociation> associations(Class<?> type) { return ASSOCIATIONS.get(type); }
 }

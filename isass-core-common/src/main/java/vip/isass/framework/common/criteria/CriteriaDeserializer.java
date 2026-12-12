@@ -7,7 +7,6 @@ import tools.jackson.databind.DeserializationContext;
 import tools.jackson.databind.JavaType;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ValueDeserializer;
-import tools.jackson.databind.node.ObjectNode;
 import vip.isass.framework.common.criteria.type.IWhereConditionCriteria;
 import vip.isass.framework.common.criteria.impl.type.Condition;
 import vip.isass.framework.common.support.JsonUtil;
@@ -69,7 +68,6 @@ public final class CriteriaDeserializer extends ValueDeserializer<ICriteria<?, ?
             CriteriaMetadata.Binding binding = CriteriaMetadata.binding(target.getClass(), property);
             if (binding == null) throw new IllegalArgumentException("未知 Criteria 字段: " + property);
             try {
-                if (property.equals("loadRelated")) restoreRelatedEntityTypes(entry.getValue(), target);
                 Object value = context.readTreeAsValue(entry.getValue(), context.getTypeFactory().constructType(binding.type()));
                 binding.set(target, value);
             } catch (ReflectiveOperationException exception) {
@@ -97,20 +95,6 @@ public final class CriteriaDeserializer extends ValueDeserializer<ICriteria<?, ?
                 type = context.getTypeFactory().constructCollectionType(List.class, type);
             }
             condition.setValue(context.readTreeAsValue(JsonUtil.valueToTree(condition.getValue()), type));
-        }
-    }
-
-    private static void restoreRelatedEntityTypes(JsonNode relations, ICriteria<?, ?> target) {
-        if (relations.isNull()) return;
-        if (!relations.isArray()) throw new IllegalArgumentException("loadRelated 必须是数组");
-        for (JsonNode relation : relations) {
-            JsonNode child = relation.get("criteria");
-            if (!(child instanceof ObjectNode object) || object.hasNonNull("entityType")) continue;
-            String property = relation.path("property").asString();
-            var metadata = CriteriaMetadata.associations(CriteriaEntityTypes.entityClass(target)).stream()
-                    .filter(association -> association.property().equals(property))
-                    .findFirst().orElseThrow(() -> new IllegalArgumentException("未声明的关联属性: " + property));
-            object.put("entityType", CriteriaEntityTypes.entityType(metadata.targetType()));
         }
     }
 

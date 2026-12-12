@@ -2,6 +2,11 @@
 
 package vip.isass.framework.entrypoint;
 
+import vip.isass.framework.common.criteria.CriteriaMetadata;
+import vip.isass.framework.common.entity.EntityAssociation;
+import vip.isass.framework.common.entity.IEntity;
+import vip.isass.framework.common.entity.RelatedData;
+import vip.isass.framework.common.support.JsonUtil;
 import vip.isass.framework.common.support.presence.PropertyPresenceAware;
 
 import java.beans.Introspector;
@@ -44,7 +49,11 @@ public final class PropertyPresenceBinder {
             nodes.keySet().stream().map(String::valueOf).forEach(aware::markPresentProperty);
         }
         for (var entry : nodes.entrySet()) {
-            bind(readProperty(value, String.valueOf(entry.getKey())), entry.getValue());
+            String property = String.valueOf(entry.getKey());
+            Object child = value instanceof IEntity<?> entity
+                    ? bindEntityProperty(entity, property, entry.getValue())
+                    : readProperty(value, property);
+            bind(child, entry.getValue());
         }
     }
 
@@ -80,11 +89,52 @@ public final class PropertyPresenceBinder {
         Map<Object, Object> projected = new LinkedHashMap<>();
         nodes.forEach((key, node) -> {
             String property = String.valueOf(key);
+            if (value instanceof IEntity<?> entity && entity.relatedData().has(property)) return;
             if (presence != null && !presence.contains(property)) return;
             Object propertyValue = readProperty(value, property);
             projected.put(key, project(propertyValue, node));
         });
+        if (value instanceof IEntity<?> entity) {
+            for (String alias : entity.relatedData().aliases()) {
+                if (!entity.isPropertyPresent(alias)) continue;
+                Object submitted = entity.relatedData().value(alias);
+                projected.put(alias, entity.relatedData().isUnbound(alias) ? submitted
+                        : project(submitted, JsonUtil.convertValue(submitted, Object.class)));
+            }
+        }
         return projected;
+    }
+
+    private static Object bindEntityProperty(IEntity<?> entity, String property, Object node) {
+        if (CriteriaMetadata.field(entity.getClass(), property) != null || descriptors(entity).containsKey(property)) {
+            return readProperty(entity, property);
+        }
+        if (entity.relatedData() != RelatedData.empty()) entity.relatedData().capture(property, node);
+        return null;
+    }
+
+    /** Resolve one captured field using a trusted server-side lifecycle or a typed business command. */
+    public static void claimAssociation(IEntity<?> source, EntityAssociation rule) {
+        var related = source.relatedData();
+        String alias = rule.property();
+        if (!related.isUnbound(alias)) return;
+        if (!rule.nestedWrite()) throw new IllegalArgumentException("关联不支持嵌套写入: " + alias);
+        Object wire = related.value(alias);
+        if (wire == null) related.put(alias, null);
+        else if (rule.kind() == EntityAssociation.Kind.ONE) related.put(alias, rule.targetType(), rule.kind(), decode(rule, wire));
+        else if (wire instanceof List<?> list) {
+            if (list.size() > 500) throw new IllegalArgumentException("关联一次最多提交 500 项: " + alias);
+            related.put(alias, rule.targetType(), rule.kind(), list.stream().map(node -> decode(rule, node)).toList());
+        } else {
+            throw new IllegalArgumentException("多条关联写入必须为数组: " + alias);
+        }
+    }
+
+    private static IEntity<?> decode(EntityAssociation rule, Object wire) {
+        if (!(wire instanceof Map<?, ?>)) throw new IllegalArgumentException("关联写入必须为对象: " + rule.property());
+        IEntity<?> target = JsonUtil.convertValue(wire, rule.targetType());
+        bind(target, wire);
+        return target;
     }
 
     /** JSON/gRPC object-tree keys are strings even when the declared Java Map key type is Long or another scalar. */

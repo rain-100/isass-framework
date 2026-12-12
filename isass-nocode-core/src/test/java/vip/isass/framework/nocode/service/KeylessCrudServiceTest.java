@@ -4,8 +4,10 @@ package vip.isass.framework.nocode.service;
 
 import org.junit.jupiter.api.Test;
 import vip.isass.framework.common.criteria.impl.type.FullTypeCriteria;
-import vip.isass.framework.common.entity.IEntity;
+import vip.isass.framework.common.criteria.RelatedCondition;
+import vip.isass.framework.entrypoint.annotation.EntrypointInfo;
 import vip.isass.framework.common.entity.EntityAssociation;
+import vip.isass.framework.common.entity.IEntity;
 import vip.isass.framework.common.page.Page;
 import vip.isass.framework.database.core.repository.IRepository;
 import vip.isass.framework.nocode.entity.SuperCudReq;
@@ -133,12 +135,14 @@ class KeylessCrudServiceTest {
         LocalService service = new LocalService(repository);
         Entity source = new Entity("parent", "value");
         source.setMembers(List.of(new Entity("child", "value")));
-        AssociationWriteCoordinator writer = new AssociationWriteCoordinator(List.of(service));
+        AssociationWriteCoordinator writer = new AssociationWriteCoordinator(List.of(service),
+                (target, request) -> { }, () -> List.of(new Associations()));
         assertThrows(UnsupportedOperationException.class, () -> new CrudWriteExecutor(writer)
                 .superCud(service, SuperCudReq.add(source)));
         AssociationQueryCoordinator reader = new AssociationQueryCoordinator(List.of(service));
         assertThrows(UnsupportedOperationException.class, () -> new CrudQueryExecutor(reader, List.of())
-                .query(service, CrudQueryReq.page(new Criteria().loadRelated("members"))));
+                .query(service, CrudQueryReq.page(new Criteria().loadRelated(RelatedCondition.many(
+                        "relatedMembers", "probe/settings", Entity.class, Entity::getCode, Entity::getCode)))));
         verifyNoInteractions(repository);
     }
 
@@ -207,11 +211,7 @@ class KeylessCrudServiceTest {
 
         public void setMembers(List<Entity> members) {
             this.members = members;
-        }
-
-        @Override
-        public List<EntityAssociation> associations() {
-            return List.of(EntityAssociation.many("members", Entity.class, "code", "code"));
+            markPresentProperty("members");
         }
 
         @Override
@@ -220,9 +220,18 @@ class KeylessCrudServiceTest {
         }
     }
 
+    private static final class Associations implements CrudWriteLifecycleListener {
+        @Override
+        public List<EntityAssociation> writeAssociations(Class<?> sourceType) {
+            return sourceType == Entity.class ? List.of(
+                    EntityAssociation.many("members", Entity.class, "code", "code").writable()) : List.of();
+        }
+    }
+
     public static class Criteria extends FullTypeCriteria<Entity, Criteria> {
     }
 
+    @EntrypointInfo(serviceName = "test", contextName = "probe", resourceName = "settings")
     interface RemoteFacade extends ICrudService<Entity, Criteria, Serializable> {
     }
 

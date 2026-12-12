@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import vip.isass.framework.common.criteria.JoinCondition;
 import vip.isass.framework.common.criteria.WhereCondition;
 import vip.isass.framework.common.criteria.impl.type.Condition;
+import vip.isass.framework.common.entity.EntityAssociation.Kind;
 import vip.isass.framework.security.data.DataReadContext;
 import vip.isass.framework.security.data.DataReadPolicy;
 import vip.isass.framework.security.data.TenantReadContext;
@@ -86,7 +87,7 @@ class DataReadPolicySqlTest {
                         .setSourceProperty("id")
                         .setCondition(Condition.Compare.EQUAL)
                         .setTargetProperty("id")
-                        .setResultProperty("related"))
+                        .setResultProperty("relatedRows").setResultKind(Kind.MANY))
                 .exists(new ProbeCriteria())
                 .in("id", new ProbeCriteria().setReturnField("id"));
         try (var tenant = TenantReadContext.open(type -> List.of(WhereCondition.eq("id", 7L)));
@@ -140,7 +141,7 @@ class DataReadPolicySqlTest {
                         .setSourceProperty("id")
                         .setCondition(Condition.Compare.EQUAL)
                         .setTargetProperty("id")
-                        .setResultProperty("related"))
+                        .setResultProperty("relatedRows").setResultKind(Kind.MANY))
                 .exists(new ProbeCriteria().equals("label", "child"))
                 .in("id", new ProbeCriteria().setReturnField("id"));
         try (var ignored = DataReadContext.open(policy())) {
@@ -184,7 +185,7 @@ class DataReadPolicySqlTest {
                     () -> WrapperUtil.getQueryWrapper(new ProbeCriteria().in("id", new ProbeCriteria().setReturnField("label"))));
             assertThrows(IllegalArgumentException.class, () -> WrapperUtil.getQueryWrapper(new ProbeCriteria()
                     .leftJoin(new JoinCondition().setTargetCriteria(new ProbeCriteria()).setSourceProperty("label")
-                            .setCondition(Condition.Compare.EQUAL).setTargetProperty("label").setResultProperty("related"))));
+                            .setCondition(Condition.Compare.EQUAL).setTargetProperty("label").setResultProperty("relatedRows").setResultKind(Kind.MANY))));
         }
     }
 }

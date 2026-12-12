@@ -18,8 +18,6 @@ import freemarker.template.TemplateHashModel;
 import freemarker.template.Version;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import vip.isass.framework.nocode.generator.association.GeneratorAssociation;
-import vip.isass.framework.nocode.generator.association.EntityRelationDefinition;
 import vip.isass.framework.nocode.generator.model.EntityModelDefinition;
 import vip.isass.framework.nocode.generator.model.EntityFieldDefinition;
 import vip.isass.framework.nocode.generator.association.EntityRelationValidator;
@@ -67,10 +65,9 @@ public class MybatisPlusGenerator {
     public static void generate(MybatisPlusGeneratorMeta meta) {
         List<MybatisPlusGeneratorMeta> contextMetas = generationMetas(meta);
         List<MybatisPlusGeneratorMeta> catalogMetas = generationMetas(meta, false);
-        Map<String, String> entityPackages = entityPackages(catalogMetas);
         validateRelations(meta, catalogMetas);
         contextMetas.forEach(contextMeta -> {
-            generateApiFiles(contextMeta, entityPackages);
+            generateApiFiles(contextMeta);
             generateServiceFiles(contextMeta);
         });
     }
@@ -179,23 +176,6 @@ public class MybatisPlusGenerator {
         return NamingStrategy.capitalFirst(NamingStrategy.underlineToCamel(entityPart));
     }
 
-    private static Map<String, String> entityPackages(List<MybatisPlusGeneratorMeta> metas) {
-        Map<String, String> result = new TreeMap<>();
-        for (MybatisPlusGeneratorMeta meta : metas) {
-            String entityPackage = meta.getPackageName() + "." + meta.getContext() + ".domain.model.entity";
-            for (String table : meta.getIncludeTables()) {
-                String entityName = entityNameOf(table, meta.getTablePrefix());
-                String existingPackage = result.putIfAbsent(entityName, entityPackage);
-                if (existingPackage != null && !existingPackage.equals(entityPackage)) {
-                    throw new IllegalStateException("实体简单类名 " + entityName + " 同时属于 "
-                            + existingPackage + " 和 " + entityPackage
-                            + "，关联目标无法唯一解析，请调整实体命名");
-                }
-            }
-        }
-        return result;
-    }
-
     private static void validateRelations(
             MybatisPlusGeneratorMeta meta, List<MybatisPlusGeneratorMeta> catalogMetas) throws SQLException {
         Map<String, Map<String, Integer>> entityColumns = new TreeMap<>();
@@ -269,7 +249,7 @@ public class MybatisPlusGenerator {
     }
 
     @SneakyThrows
-    private static void generateApiFiles(MybatisPlusGeneratorMeta meta, Map<String, String> entityPackages) {
+    private static void generateApiFiles(MybatisPlusGeneratorMeta meta) {
         String outputDir = meta.getApiOutputDir() != null
                 ? meta.getApiOutputDir() + "/src/main/java"
                 : meta.getOutputDir() + "/src/main/java";
@@ -336,26 +316,6 @@ public class MybatisPlusGenerator {
                                     }
                                     objectMap.put("modelFields", fields);
                                     objectMap.put("tenantIsolation", model.tenantIsolation());
-                                    List<GeneratorAssociation> associations =
-                                            meta.getRelations().stream()
-                                                    .filter(relation -> relation.sourceEntity().equals(table.getEntityName()))
-                                                    .map(EntityRelationDefinition::association)
-                                                    .toList();
-                                    objectMap.put("associations", associations);
-                                    String entityPackage = meta.getPackageName() + "." + meta.getContext()
-                                            + ".domain.model.entity";
-                                    objectMap.put("associationImports", associations.stream()
-                                            .map(association -> {
-                                                String targetPackage = entityPackages.get(association.targetEntity());
-                                                return targetPackage == null || targetPackage.equals(entityPackage)
-                                                        ? null
-                                                        : targetPackage + "." + association.targetEntity();
-                                            })
-                                            .filter(importName -> importName != null)
-                                            .distinct()
-                                            .toList());
-                                    objectMap.put("treeCascadeDelete",
-                                            meta.getTreeCascadeDeleteEntities().contains(table.getEntityName()));
                                     objectMap.put("tableDescription",
                                             TableAssociationParser.description(table.getComment()));
                                 })

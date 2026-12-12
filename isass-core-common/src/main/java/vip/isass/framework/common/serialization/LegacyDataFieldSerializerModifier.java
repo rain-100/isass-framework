@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.SerializationConfig;
 import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.ser.BeanPropertyWriter;
 import com.fasterxml.jackson.databind.ser.BeanSerializerModifier;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -16,7 +17,9 @@ public final class LegacyDataFieldSerializerModifier extends BeanSerializerModif
     @Override
     public List<BeanPropertyWriter> changeProperties(SerializationConfig config, BeanDescription bean,
                                                     List<BeanPropertyWriter> properties) {
-        return properties.stream().map(ProtectedWriter::new).map(BeanPropertyWriter.class::cast).toList();
+        List<BeanPropertyWriter> protectedProperties = new ArrayList<>(properties.size());
+        properties.forEach(property -> protectedProperties.add(new ProtectedWriter(property)));
+        return protectedProperties;
     }
 
     private static final class ProtectedWriter extends BeanPropertyWriter {

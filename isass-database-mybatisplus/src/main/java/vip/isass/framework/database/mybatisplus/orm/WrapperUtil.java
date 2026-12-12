@@ -36,7 +36,6 @@ import vip.isass.framework.common.converter.ConvertUtil;
 import vip.isass.framework.common.criteria.BaseCondition;
 import vip.isass.framework.common.criteria.ConditionTraversal;
 import vip.isass.framework.common.criteria.CriteriaEntityTypes;
-import vip.isass.framework.common.criteria.CriteriaMetadata;
 import vip.isass.framework.common.criteria.EmptyCriteria;
 import vip.isass.framework.common.criteria.ICriteria;
 import vip.isass.framework.common.criteria.IRelatedQueryCriteria;
@@ -58,7 +57,6 @@ import vip.isass.framework.security.data.DataReadContext;
 import vip.isass.framework.security.data.TenantReadContext;
 import vip.isass.framework.security.data.TrustedReadContext;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -327,7 +325,8 @@ public class WrapperUtil {
                                                     ICriteria<?, ?> criteria,
                                                     List<JoinedTarget> joinedTargets,
                                                     MpjWrapper.QueryUsage usage) {
-        if (usage == MpjWrapper.QueryUsage.FROM || usage == MpjWrapper.QueryUsage.JOIN) {
+        if (usage == MpjWrapper.QueryUsage.FROM || usage == MpjWrapper.QueryUsage.JOIN
+                || usage == MpjWrapper.QueryUsage.JOIN_FILTER) {
             wrapper.selectAll();
             return usage == MpjWrapper.QueryUsage.JOIN ? selectNestedJoinColumns(wrapper, joinedTargets) : List.of();
         }
@@ -336,10 +335,13 @@ public class WrapperUtil {
             return List.of();
         }
         if (usage == MpjWrapper.QueryUsage.ENTITY) {
-            for (JoinedTarget joined : joinedTargets) {
-                wrapper.addLabel(createJoinResultMapping(wrapper.getEntityClass(), joined),
-                        Collection.class.isAssignableFrom(resolveJoinResultField(wrapper.getEntityClass(), joined.condition()).getType()));
+            List<JoinResultPlan> projected = createJoinResultPlans(wrapper.getEntityClass(), joinedTargets);
+            for (JoinResultPlan plan : projected) {
+                wrapper.addLabel(createJoinResultMapping(joinedTargets.get(plan.branch()), plan),
+                        Collection.class.isAssignableFrom(plan.mappingType()));
             }
+            if (!joinedTargets.isEmpty() && projected.isEmpty()) wrapper.collapseFilterJoinRoots();
+            wrapper.joinResultPlans(projected);
         }
         Collection<String> returnFields = criteria instanceof IReturnFieldCriteria<?, ?> fields
                 ? fields.getReturnFields() : null;
@@ -464,6 +466,10 @@ public class WrapperUtil {
      */
     private static JoinedTarget processJoin(MpjWrapper<?> wrapper, JoinCondition join, Set<Object> activePath) {
         Objects.requireNonNull(join.getJoinType(), "JOIN 缺少 joinType");
+        boolean filterOnly = filterOnly(join);
+        if (filterOnly && (join.getResultProperty() != null || join.getResultKind() != null)) {
+            throw new IllegalArgumentException("仅筛选的 JOIN 不接受结果别名或类型");
+        }
         ICriteria<?, ?> target = Objects.requireNonNull(join.getTargetCriteria(), "JOIN 缺少 targetCriteria");
         validateNestedPage(target);
         if (join.getJoinType() == JoinType.FULL) {
@@ -475,6 +481,7 @@ public class WrapperUtil {
         Class<?> type = CriteriaEntityTypes.entityClass(target);
         BaseColumn<?> table = BaseColumnFactory.create(type);
         boolean derived = hasDerivedTableConditions(target)
+                || !TrustedReadContext.conditions(target).isEmpty()
                 || TableInfoHelper.getTableInfo(type).isWithLogicDelete()
                 || TenantReadContext.current() != null && !TenantReadContext.current().conditions(type).isEmpty()
                 || DataReadContext.current() != null && !DataReadContext.current().conditions(type).isEmpty();
@@ -484,8 +491,9 @@ public class WrapperUtil {
         List<DerivedField> derivedFields = List.of();
         if (derived) {
             input = wrapper.subquery(type, false);
-            QueryBuildResult result = getQueryWrapper(input, target, null, MpjWrapper.QueryUsage.JOIN, activePath);
-            nested = result.joinedTargets();
+            QueryBuildResult result = getQueryWrapper(input, target, null,
+                    filterOnly ? MpjWrapper.QueryUsage.JOIN_FILTER : MpjWrapper.QueryUsage.JOIN, activePath);
+            nested = filterOnly ? List.of() : result.joinedTargets();
             derivedFields = result.derivedFields();
             inputSql = input.querySql();
         } else {
@@ -508,36 +516,31 @@ public class WrapperUtil {
         return new JoinedTarget(join, table, nested, derivedFields);
     }
 
-    /**
-     * 解析 JOIN 结果在源实体中的接收字段。
-     */
-    private static Field resolveJoinResultField(Class<?> sourceType, JoinCondition join) {
-        String property = JoinResultPropertyResolver.resolve(sourceType, join).property();
-        Field field = CriteriaMetadata.field(sourceType, property);
-        if (field == null) {
-            throw new IllegalArgumentException("JOIN 结果字段不存在: " + sourceType.getName() + "." + property);
-        }
-        return field;
+    private static boolean filterOnly(JoinCondition join) {
+        return JoinResultPropertyResolver.isFilterOnly(join);
     }
 
-    /**
-     * 校验接收字段的单体类型或集合元素类型是否可容纳 JOIN 目标。
-     */
-    private static void validateJoinResultField(Field field, Class<?> sourceType, Class<?> targetType) {
-        String property = field.getName();
-        boolean collection = Collection.class.isAssignableFrom(field.getType());
-        if (collection) {
-            Class<?> elementType = CriteriaMetadata.elementType(sourceType, property);
-            if (elementType == null || !elementType.isAssignableFrom(targetType)) {
-                throw new IllegalArgumentException("JOIN 集合元素类型不匹配: " + property);
+    private static List<JoinResultPlan> createJoinResultPlans(Class<?> sourceType, List<JoinedTarget> targets) {
+        List<JoinResultPlan> result = new ArrayList<>();
+        Set<String> aliases = new LinkedHashSet<>();
+        for (int branch = 0; branch < targets.size(); branch++) {
+            JoinedTarget joined = targets.get(branch);
+            if (filterOnly(joined.condition())) continue;
+            var projection = JoinResultPropertyResolver.resolveResult(sourceType, joined.condition());
+            if (!aliases.add(projection.property())) {
+                throw new IllegalArgumentException("JOIN 结果别名重复: " + projection.property());
             }
-            if (!field.getType().isAssignableFrom(ArrayList.class)
-                    && !field.getType().isAssignableFrom(LinkedHashSet.class)) {
-                throw new IllegalArgumentException("不支持的 JOIN 集合字段类型: " + property);
+            try {
+                if (sourceType.getMethod("relatedData").getDeclaringClass() == IEntity.class) {
+                    throw new IllegalArgumentException("实体未提供 JOIN 结果存储: " + sourceType.getName());
+                }
+            } catch (NoSuchMethodException exception) {
+                throw new IllegalArgumentException("实体未提供 JOIN 结果存储: " + sourceType.getName(), exception);
             }
-        } else if (!field.getType().isAssignableFrom(targetType)) {
-            throw new IllegalArgumentException("JOIN 结果字段类型不匹配: " + property);
+            result.add(new JoinResultPlan(branch, projection,
+                    createJoinResultPlans(projection.targetType(), joined.nested())));
         }
+        return result;
     }
 
     /**
@@ -570,6 +573,7 @@ public class WrapperUtil {
         List<DerivedField> fields = new ArrayList<>();
         for (int branch = 0; branch < nested.size(); branch++) {
             JoinedTarget joined = nested.get(branch);
+            if (filterOnly(joined.condition())) continue;
             Class<?> type = joined.table().getColumnClass();
             for (String property : resolveReturnFields(joined.condition().getTargetCriteria(), type, true, false)) {
                 String alias = "__isass_related_" + fields.size();
@@ -593,13 +597,11 @@ public class WrapperUtil {
      * 为直接 JOIN 目标创建 MPJ 的单体或集合结果映射。
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static Label<?> createJoinResultMapping(Class<?> sourceType, JoinedTarget joined) {
+    private static Label<?> createJoinResultMapping(JoinedTarget joined, JoinResultPlan plan) {
         JoinCondition join = joined.condition();
         BaseColumn<?> table = joined.table();
-        Field field = resolveJoinResultField(sourceType, join);
         Class<?> targetType = table.getColumnClass();
-        validateJoinResultField(field, sourceType, targetType);
-        MybatisLabel.Builder builder = new MybatisLabel.Builder(field.getName(), table, field.getType(), targetType, false);
+        MybatisLabel.Builder builder = new MybatisLabel.Builder(plan.mappingProperty(), table, plan.mappingType(), targetType, false);
         for (String selected : resolveReturnFields(join.getTargetCriteria(), targetType, true, false)) {
             Column column = BaseColumnFactory.column(table, selected);
             if (ColumnCache.getMapField(targetType).get(selected).isPk()) {
@@ -608,9 +610,9 @@ public class WrapperUtil {
                 builder.result(column);
             }
         }
-        for (int branch = 0; branch < joined.nested().size(); branch++) {
-            builder.build().getMybatisLabels().add(createNestedJoinResultMapping(targetType, table, joined.nested().get(branch),
-                    joined.derivedFields(), List.of(branch)));
+        for (JoinResultPlan child : plan.children()) {
+            builder.build().getMybatisLabels().add(createNestedJoinResultMapping(table, joined.nested().get(child.branch()),
+                    joined.derivedFields(), List.of(child.branch()), child));
         }
         return builder.build();
     }
@@ -619,12 +621,10 @@ public class WrapperUtil {
      * 根据派生表输出的列别名，递归创建更深层关联的结果映射。
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static Label<?> createNestedJoinResultMapping(Class<?> sourceType, BaseColumn<?> outerTable, JoinedTarget joined,
-                                         List<DerivedField> projected, List<Integer> path) {
-        Field field = resolveJoinResultField(sourceType, joined.condition());
+    private static Label<?> createNestedJoinResultMapping(BaseColumn<?> outerTable, JoinedTarget joined,
+                                         List<DerivedField> projected, List<Integer> path, JoinResultPlan plan) {
         Class<?> targetType = joined.table().getColumnClass();
-        validateJoinResultField(field, sourceType, targetType);
-        MybatisLabelFree.Builder builder = new MybatisLabelFree.Builder(field.getName(), field.getType(), targetType);
+        MybatisLabelFree.Builder builder = new MybatisLabelFree.Builder(plan.mappingProperty(), plan.mappingType(), targetType);
         String outerKey = TableInfoHelper.getTableInfo(outerTable.getColumnClass()).getKeyProperty();
         // MPJ Free.Builder 在 build 时要求至少一个字段；先用根主键初始化，再换成派生表的实际投影。
         MybatisLabelFree<?> label = builder.id(BaseColumnFactory.column(outerTable, outerKey)).build();
@@ -641,11 +641,11 @@ public class WrapperUtil {
                     original.getColumnType(), projection.property(), true, fieldInfo);
             label.getResultList().add(new Result.Builder(original.isPk(), outerTable, exposed).build());
         }
-        for (int branch = 0; branch < joined.nested().size(); branch++) {
+        for (JoinResultPlan child : plan.children()) {
             List<Integer> childPath = new ArrayList<>(path);
-            childPath.add(branch);
-            label.getMybatisLabels().add(createNestedJoinResultMapping(targetType, outerTable, joined.nested().get(branch),
-                    projected, childPath));
+            childPath.add(child.branch());
+            label.getMybatisLabels().add(createNestedJoinResultMapping(outerTable, joined.nested().get(child.branch()),
+                    projected, childPath, child));
         }
         return label;
     }
@@ -904,6 +904,9 @@ public class WrapperUtil {
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static void processWriteJoin(JoinAbstractLambdaWrapper<?, ?> wrapper, JoinCondition join, int index) {
+        if (Boolean.TRUE.equals(join.getFilterOnlyFlag()) || join.getTargetResource() != null || join.getResultKind() != null) {
+            throw new IllegalArgumentException("写入 JOIN 不接受动态读取条件");
+        }
         JoinType type = Objects.requireNonNull(join.getJoinType(), "JOIN 缺少 joinType");
         if (type != JoinType.LEFT && type != JoinType.INNER) {
             throw new UnsupportedOperationException("写入 JOIN[" + index + "] 不支持 " + type);

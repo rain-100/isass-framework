@@ -10,11 +10,17 @@ import com.github.yulichang.extension.apt.matedata.Column;
 import com.github.yulichang.extension.apt.toolkit.AptWrapperUtils;
 import com.github.yulichang.wrapper.segments.SelectApt;
 import com.github.yulichang.wrapper.segments.SelectCache;
+import vip.isass.framework.common.entity.IEntity;
+
+import java.util.List;
 
 /**
  * Criteria 使用 MPJ 的结构化动态字段；子查询与父查询共享 ORM 参数空间。
  */
 final class MpjWrapper<T> extends AptQueryWrapper<T> {
+
+    private boolean collapseFilterJoinRoots;
+    private List<JoinResultPlan> joinResultPlans = List.of();
 
     /**
      * 标识查询 Wrapper 的使用位置，供构建阶段确定选列与关联对象的结果映射。
@@ -30,6 +36,9 @@ final class MpjWrapper<T> extends AptQueryWrapper<T> {
         /** JOIN 派生表的输入；保留根表列，并输出嵌套关联列供外层映射。 */
         JOIN,
 
+        /** JOIN 输入仅供筛选；嵌套 JOIN 仍执行，但不为外层输出关联列。 */
+        JOIN_FILTER,
+
         /** EXISTS/NOT_EXISTS 的输入；只选择常量，不配置关联结果映射。 */
         EXISTS,
 
@@ -38,6 +47,25 @@ final class MpjWrapper<T> extends AptQueryWrapper<T> {
 
         /** 供关联计数使用；选择根实体字段，但不配置关联对象的结果映射。 */
         COUNT
+    }
+
+    void collapseFilterJoinRoots() {
+        collapseFilterJoinRoots = true;
+    }
+
+    boolean requiresFilterJoinRootCollapse() {
+        return collapseFilterJoinRoots;
+    }
+
+    void joinResultPlans(List<JoinResultPlan> plans) {
+        joinResultPlans = List.copyOf(plans);
+    }
+
+    void materializeJoinResults(List<? extends IEntity<?>> records) {
+        if (joinResultPlans.isEmpty()) return;
+        for (IEntity<?> record : records) {
+            for (JoinResultPlan plan : joinResultPlans) plan.assemble(record);
+        }
     }
 
     /**

@@ -16,7 +16,6 @@ import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProcessor;
 import vip.isass.framework.common.entity.IEntity;
-import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IIdEntity;
 import vip.isass.framework.common.entity.ILogicDeleteEntity;
 import vip.isass.framework.common.entity.IParentIdEntity;
@@ -474,22 +473,6 @@ public class TableMetaRegistrar
     }
 
     private static void detectAssociations(TableMeta meta, Class<?> entityClass) {
-        Set<String> associationFields = new LinkedHashSet<>();
-        try {
-            IEntity<?> entity = (IEntity<?>) entityClass.getDeclaredConstructor().newInstance();
-            entity.associations().stream()
-                    .map(EntityAssociation::property)
-                    .forEach(associationFields::add);
-        } catch (ReflectiveOperationException ignored) {
-            // Entity metadata remains usable even if an entity has no default constructor.
-        }
-        // A generated entity may override IEntity.associations() to declare ordinary
-        // table relations. Do not rely on that override retaining IParentIdEntity's
-        // default tree projections: parent/children are never physical columns.
-        if (IParentIdEntity.class.isAssignableFrom(entityClass)) {
-            associationFields.add("parent");
-            associationFields.add("children");
-        }
-        meta.associationFields(associationFields);
+        if (IParentIdEntity.class.isAssignableFrom(entityClass)) meta.associationFields(Set.of("parent", "children"));
     }
 }

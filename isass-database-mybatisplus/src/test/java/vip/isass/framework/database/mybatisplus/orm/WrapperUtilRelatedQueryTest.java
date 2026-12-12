@@ -6,11 +6,14 @@ import org.junit.jupiter.api.Test;
 import vip.isass.framework.common.criteria.JoinCondition;
 import vip.isass.framework.common.criteria.WhereCondition;
 import vip.isass.framework.common.criteria.impl.type.Condition;
+import vip.isass.framework.common.entity.EntityAssociation.Kind;
 import vip.isass.framework.database.mybatisplus.orm.MybatisPlusExistsTest.Probe;
 import vip.isass.framework.database.mybatisplus.orm.MybatisPlusExistsTest.ProbeCriteria;
+import vip.isass.framework.security.data.TrustedReadContext;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -106,7 +109,7 @@ class WrapperUtilRelatedQueryTest {
         ProbeCriteria root = new ProbeCriteria().setReturnField("label")
                 .leftJoin(new JoinCondition().setTargetCriteria(target)
                         .setSourceProperty("id").setCondition(Condition.Compare.EQUAL).setTargetProperty("id")
-                        .setResultProperty("related"));
+                        .setResultProperty("relatedRows").setResultKind(Kind.MANY));
 
         String firstSql = queryWrapper(root).querySql();
         String secondSql = queryWrapper(root).querySql();
@@ -123,7 +126,7 @@ class WrapperUtilRelatedQueryTest {
         ProbeCriteria sensitiveJoin = new ProbeCriteria().setReturnField("label")
                 .leftJoin(new JoinCondition().setTargetCriteria(new ProbeCriteria().setReturnField("label"))
                         .setSourceProperty("createUserId").setCondition(Condition.Compare.EQUAL).setTargetProperty("id")
-                        .setResultProperty("related"));
+                        .setResultProperty("relatedRows").setResultKind(Kind.MANY));
         queryWrapper(sensitiveJoin);
         assertFalse(sensitiveJoin.getReturnFields().contains("createUserId"));
     }
@@ -133,15 +136,68 @@ class WrapperUtilRelatedQueryTest {
         ProbeCriteria joined = new ProbeCriteria().leftJoin(new JoinCondition()
                 .setTargetCriteria(new ProbeCriteria())
                 .setSourceProperty("id").setCondition(Condition.Compare.EQUAL).setTargetProperty("id")
-                .setResultProperty("related"));
+                .setResultProperty("relatedRows").setResultKind(Kind.MANY));
 
         assertFalse(queryWrapper(joined).getFrom().isBlank());
         assertFalse(assertInstanceOf(MpjWrapper.class,
                 WrapperUtil.getCountQueryWrapper(joined)).getFrom().isBlank());
         assertTrue(queryWrapper(new ProbeCriteria().exists(joined, Probe::getId, Probe::getId)).getFrom().isBlank());
         assertTrue(queryWrapper(new ProbeCriteria().crossJoin(new JoinCondition()
-                .setTargetCriteria(new ProbeCriteria()).setResultProperty("related")))
+                .setTargetCriteria(new ProbeCriteria()).setResultProperty("relatedRows").setResultKind(Kind.MANY)))
                 .getFrom().contains("CROSS JOIN"));
+    }
+
+    @Test
+    void filterOnlyJoinDoesNotRequireADeclaredAssociationOrProjectItsSubtree() {
+        ProbeCriteria target = new ProbeCriteria().setReturnField("label");
+        target.innerJoin(new JoinCondition().setTargetCriteria(new ProbeCriteria())
+                .setSourceProperty("label").setCondition(Condition.Compare.EQUAL).setTargetProperty("label"));
+        JoinCondition filter = new JoinCondition().setTargetCriteria(target)
+                .setSourceProperty("label").setCondition(Condition.Compare.EQUAL).setTargetProperty("label")
+                .setFilterOnlyFlag(true);
+        ProbeCriteria root = new ProbeCriteria().setReturnField("label").innerJoin(filter);
+
+        MpjWrapper<?> wrapper = queryWrapper(root);
+        String sql = wrapper.querySql();
+        assertTrue(sql.replaceAll("\\s+", " ").contains("INNER JOIN ( SELECT"), sql);
+        assertTrue(sql.indexOf("INNER JOIN") != sql.lastIndexOf("INNER JOIN"), sql);
+        assertTrue(wrapper.getResultMapMybatisLabel().isEmpty());
+        assertFalse(sql.contains("__isass_related_"), sql);
+        assertTrue(root.getReturnFields().contains("id"));
+        assertTrue(wrapper.requiresFilterJoinRootCollapse());
+        assertThrows(IllegalArgumentException.class, () -> queryWrapper(root.innerJoin(filter.setResultProperty("related"))));
+    }
+
+    @Test
+    void filterOnlyTargetsKeepTheirExactTrustedReadRestriction() {
+        ProbeCriteria target = new ProbeCriteria();
+        ProbeCriteria root = new ProbeCriteria().innerJoin(new JoinCondition().setTargetCriteria(target)
+                .setSourceProperty("id").setCondition(Condition.Compare.EQUAL).setTargetProperty("id")
+                .setFilterOnlyFlag(true));
+        try (var ignored = TrustedReadContext.open(target, List.of(WhereCondition.eq("label", "target-only")))) {
+            for (MpjWrapper<?> wrapper : List.of(queryWrapper(root),
+                    assertInstanceOf(MpjWrapper.class, WrapperUtil.getCountQueryWrapper(root)))) {
+                String sql = wrapper.querySql();
+                assertTrue(sql.replaceAll("\\s+", " ").contains("INNER JOIN ( SELECT"), sql);
+                assertTrue(wrapper.getParamNameValuePairs().containsValue("target-only"), sql);
+                assertTrue(wrapper.getResultMapMybatisLabel().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void projectedJoinMayContainAFilterOnlyNestedJoinWithoutAnUnexpectedResult() {
+        ProbeCriteria target = new ProbeCriteria().innerJoin(new JoinCondition().setTargetCriteria(new ProbeCriteria())
+                .setSourceProperty("label").setCondition(Condition.Compare.EQUAL).setTargetProperty("label")
+                .setFilterOnlyFlag(true));
+        ProbeCriteria root = new ProbeCriteria().leftJoin(new JoinCondition().setTargetCriteria(target)
+                .setSourceProperty("id").setCondition(Condition.Compare.EQUAL).setTargetProperty("id")
+                .setResultProperty("relatedRows").setResultKind(Kind.MANY));
+        MpjWrapper<?> wrapper = queryWrapper(root);
+        assertTrue(wrapper.getFrom().contains("INNER JOIN"), wrapper.getFrom());
+        assertEquals(1, wrapper.getResultMapMybatisLabel().size());
+        assertTrue(wrapper.getResultMapMybatisLabel().getFirst().getMybatisLabels().isEmpty());
+        assertFalse(wrapper.requiresFilterJoinRootCollapse());
     }
 
     @Test
@@ -160,6 +216,24 @@ class WrapperUtilRelatedQueryTest {
         assertTrue(delete.getFrom().contains("LEFT JOIN"), delete.getFrom());
         assertEquals("id", join.getSourceProperty());
         assertEquals("id", join.getTargetProperty());
+    }
+
+    @Test
+    void writeJoinAndNestedWriteSubqueryRejectReadOnlyJoinFeatures() {
+        List<Consumer<JoinCondition>> flags = List.of(join -> join.setFilterOnlyFlag(true),
+                join -> join.setTargetResource("fixture/probe"), join -> join.setResultKind(Kind.MANY));
+        for (Consumer<JoinCondition> flag : flags) {
+            JoinCondition join = new JoinCondition().setTargetCriteria(new ProbeCriteria())
+                    .setSourceProperty("id").setCondition(Condition.Compare.EQUAL).setTargetProperty("id");
+            flag.accept(join);
+            ProbeCriteria direct = new ProbeCriteria().equals("id", 1L).innerJoin(join);
+            assertThrows(IllegalArgumentException.class, () -> WrapperUtil.getJoinUpdateWrapper(direct));
+            assertThrows(IllegalArgumentException.class, () -> WrapperUtil.getJoinDeleteWrapper(direct));
+            ProbeCriteria nested = new ProbeCriteria().equals("id", 1L)
+                    .exists(new ProbeCriteria().innerJoin(join), Probe::getId, Probe::getId);
+            assertThrows(IllegalArgumentException.class, () -> WrapperUtil.getJoinUpdateWrapper(nested));
+            assertThrows(IllegalArgumentException.class, () -> WrapperUtil.getJoinDeleteWrapper(nested));
+        }
     }
 
     @Test
@@ -278,7 +352,7 @@ class WrapperUtilRelatedQueryTest {
                 .getMessage().contains("循环引用"));
 
         ProbeCriteria join = new ProbeCriteria();
-        join.leftJoin(new JoinCondition().setTargetCriteria(join).setResultProperty("related")
+        join.leftJoin(new JoinCondition().setTargetCriteria(join).setResultProperty("relatedRows").setResultKind(Kind.MANY)
                 .setSourceProperty("id").setTargetProperty("id").setCondition(Condition.Compare.EQUAL));
         assertTrue(assertThrows(IllegalArgumentException.class, () -> queryWrapper(join))
                 .getMessage().contains("循环引用"));
@@ -290,7 +364,7 @@ class WrapperUtilRelatedQueryTest {
                 .getMessage().contains("循环引用"));
 
         ProbeCriteria on = new ProbeCriteria().leftJoin(new JoinCondition()
-                .setTargetCriteria(new ProbeCriteria()).setResultProperty("related").setChildren(List.of(group)));
+                .setTargetCriteria(new ProbeCriteria()).setResultProperty("relatedRows").setResultKind(Kind.MANY).setChildren(List.of(group)));
         assertTrue(assertThrows(IllegalArgumentException.class, () -> queryWrapper(on))
                 .getMessage().contains("循环引用"));
     }

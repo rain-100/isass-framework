@@ -24,15 +24,9 @@ public interface IRelatedQueryCriteria<E extends IEntity<E>, C extends IRelatedQ
     List<JoinCondition> getJoinConditions();
     C setJoinConditions(List<JoinCondition> conditions);
 
-    default C loadRelated(String property) { return loadRelated(property, null); }
-
-    default C loadRelated(String property, ICriteria<?, ?> criteria) {
-        return loadRelated(new RelatedCondition().setProperty(property).setCriteria(criteria));
-    }
-
     @SuppressWarnings("unchecked")
     default C loadRelated(RelatedCondition condition) {
-        Objects.requireNonNull(condition, "condition");
+        Objects.requireNonNull(condition, "condition").requireExplicitKeys();
         getLoadRelated().removeIf(existing -> Objects.equals(existing.getProperty(), condition.getProperty()));
         getLoadRelated().add(condition);
         return (C) this;

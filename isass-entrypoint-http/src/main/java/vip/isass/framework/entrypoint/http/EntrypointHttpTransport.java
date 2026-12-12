@@ -147,7 +147,16 @@ public final class EntrypointHttpTransport implements EntrypointTransport {
             }
             JsonNode data = response.has("data") ? response.path("data") : response;
             if (data.isNull() || data.isMissingNode()) return null;
-            return JsonUtil.convertValue(data, operation.returnType());
+            Object result = JsonUtil.convertValue(data, operation.returnType());
+            if (operation.nocode()) {
+                for (ParameterDefinition parameter : operation.parameters()) {
+                    if (parameter.source() != ParameterSource.QUERY || !parameter.objectQuery()
+                            || arguments[parameter.index()] == null) continue;
+                    QueryParamConverter converter = QueryParamConverter.select(queryConverters, parameter.javaType());
+                    if (converter != null) converter.restoreResponse(arguments[parameter.index()], result, data);
+                }
+            }
+            return result;
         } catch (EntrypointTransportException exception) {
             throw exception;
         } catch (RuntimeException exception) {

@@ -35,12 +35,15 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 /**
  * 防止跨 HTTP QUERY / gRPC 往返时丢失嵌套类型、空 Criteria、特殊字符或重复登记条件。
  * HTTP 使用真实 MVC 绑定链，gRPC 使用随机本机端口；不访问业务数据库、不改变鉴权配置。
  */
 class CriteriaTransportTest {
+    private static final long RELATED_ID = 9_007_199_254_740_993L;
+
     @Test
     void subclassFieldReferenceOverloadDoesNotChangeTheProjectionQueryType() {
         var converter = new CriteriaQueryParamConverter();
@@ -77,14 +80,19 @@ class CriteriaTransportTest {
         var definition = registry.require("criteria-test", "probe", "echo");
         var operation = definition.operations().getFirst();
         TransportItemCriteria child = new TransportItemCriteria().equals("name", "中文 &+%,=?");
+        TransportItemCriteria relationTarget = new TransportItemCriteria()
+                .equals("name", "中文 &+%,=?").equals("id", RELATED_ID);
         TransportItemCriteria query = new TransportItemCriteria()
                 .leftJoin(TransportItem.class, TransportItem::getId, TransportItem::getId)
                 .exists(child, TransportItem::getId, TransportItem::getId)
                 .in(TransportItem::getId, child, TransportItem::getId)
-                .loadRelated("items", child)
+                .loadRelated(RelatedCondition.many("items", "probe/item", relationTarget,
+                        TransportItem::getId, TransportItem::getId))
                 .setFromCriteria(new TransportItemCriteria().setId(7L))
                 .setReturnFields(List.of("id", "name"));
-        var expected = JsonUtil.valueToTree(query);
+        // Compare JSON wire values, not Jackson's internal IntNode vs LongNode classes.
+        // A resource-resolved target stays raw until the server resolves the actual target class.
+        var expected = JsonUtil.readTree(JsonUtil.writeValue(query));
 
         var converter = new CriteriaQueryParamConverter();
         var controller = new EntrypointHttpServer(registry, registry, List.of(converter));
@@ -95,8 +103,8 @@ class CriteriaTransportTest {
         var http = new EntrypointHttpTransport(client, ignored -> URI.create("http://localhost"),
                 List.of(), List.of(converter));
         Object httpResult = http.invoke(definition, operation, new Object[]{query});
-        assertInstanceOf(TransportItemCriteria.class, httpResult);
-        assertEquals(expected, JsonUtil.valueToTree(httpResult));
+        assertEquals(expected, JsonUtil.readTree(JsonUtil.writeValue(httpResult)));
+        verifyResourceBoundTarget(assertInstanceOf(TransportItemCriteria.class, httpResult));
 
         var adapter = new EntrypointGrpcServerAdapter(registry, registry);
         Server server = NettyServerBuilder.forPort(0).addService(adapter.serviceDefinitions().getFirst()).build().start();
@@ -110,14 +118,23 @@ class CriteriaTransportTest {
             properties.getServices().put("criteria-test", endpoint);
             grpc = new EntrypointGrpcTransport(properties);
             Object grpcResult = grpc.invoke(definition, operation, new Object[]{query});
-            assertInstanceOf(TransportItemCriteria.class, grpcResult);
-            assertEquals(expected, JsonUtil.valueToTree(grpcResult));
+            assertEquals(expected, JsonUtil.readTree(JsonUtil.writeValue(grpcResult)));
+            verifyResourceBoundTarget(assertInstanceOf(TransportItemCriteria.class, grpcResult));
         } finally {
             if (grpc != null) {
                 grpc.close();
             }
             server.shutdownNow().awaitTermination();
         }
+    }
+
+    private static void verifyResourceBoundTarget(TransportItemCriteria result) {
+        var relation = result.getLoadRelated().getFirst();
+        assertNull(relation.getCriteria());
+        var target = assertInstanceOf(TransportItemCriteria.class, relation.getCriteriaFor(TransportItem.class));
+        assertEquals(RELATED_ID, target.getEquals("id", Long.class));
+        assertEquals("中文 &+%,=?", target.getEquals("name"));
+        assertEquals(1L, target.getPageNum());
     }
 
     @EntrypointInfo(serviceName = "criteria-test", contextName = "probe", resourceName = "echo")

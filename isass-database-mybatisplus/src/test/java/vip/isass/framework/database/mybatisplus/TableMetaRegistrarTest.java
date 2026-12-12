@@ -2,10 +2,13 @@
 
 package vip.isass.framework.database.mybatisplus;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.config.GlobalConfig;
 import com.baomidou.mybatisplus.core.metadata.TableFieldInfo;
 import com.baomidou.mybatisplus.core.metadata.TableInfo;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.handlers.Jackson3TypeHandler;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.ibatis.mapping.ResultMap;
 import org.apache.ibatis.mapping.ResultMapping;
 import org.apache.ibatis.reflection.Reflector;
@@ -15,7 +18,6 @@ import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import vip.isass.framework.common.criteria.ICriteria;
 import vip.isass.framework.common.entity.IEntity;
-import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IIdEntity;
 import vip.isass.framework.common.entity.ILogicDeleteEntity;
 import vip.isass.framework.common.entity.IParentIdEntity;
@@ -63,29 +65,19 @@ class TableMetaRegistrarTest {
     }
 
     @Test
-    void excludesResponseOnlyAssociationFieldsFromMybatisMetadata() throws Exception {
-        Configuration configuration = new Configuration();
-        TableInfo tableInfo = new TableInfo(configuration, ParentEntity.class);
-        TableFieldInfo name = new TableFieldInfo(new GlobalConfig().setDbConfig(new GlobalConfig.DbConfig()), tableInfo,
-                ParentEntity.class.getDeclaredField("name"), new Reflector(ParentEntity.class), false, false);
-        TableFieldInfo children = new TableFieldInfo(new GlobalConfig().setDbConfig(new GlobalConfig.DbConfig()), tableInfo,
-                ParentEntity.class.getDeclaredField("children"), new Reflector(ParentEntity.class), false, false);
-        setField(tableInfo, "fieldList", new ArrayList<>(List.of(name, children)));
-        tableMetas().put(ParentEntity.class, new TableMeta().tableName("parent_entity")
-                .associationFields(Set.of("children")));
-
-        tableInfo = new TableMetaRegistrar().postTableInfo(tableInfo, configuration);
-
+    void ordinaryTransientProjectionsDoNotBecomeMybatisColumns() {
+        Configuration configuration = new MybatisConfiguration();
+        TableInfo tableInfo = TableInfoHelper.initTableInfo(new MapperBuilderAssistant(configuration, "projection-test"), ParentEntity.class);
         assertEquals(List.of("name"), tableInfo.getFieldList().stream().map(TableFieldInfo::getProperty).toList());
     }
 
     @Test
-    void alwaysExcludesTreeProjectionsWhenEntityOverridesAssociations() throws Exception {
+    void recognizesOnlyParentAndChildrenAsStructuralTreeProjections() throws Exception {
         Method registerEntity = TableMetaRegistrar.class.getDeclaredMethod("registerEntity", Class.class);
         registerEntity.setAccessible(true);
         registerEntity.invoke(null, TreeEntityWithCustomAssociation.class);
 
-        assertEquals(Set.of("detail", "parent", "children"),
+        assertEquals(Set.of("parent", "children"),
                 tableMetas().get(TreeEntityWithCustomAssociation.class).associationFields());
     }
 
@@ -236,14 +228,11 @@ class TableMetaRegistrarTest {
     static class ParentEntity implements IIdEntity<Long, ParentEntity> {
         private Long id;
         private String name;
-        private List<ChildEntity> children;
+        private transient List<ChildEntity> children;
 
         @Override public Long getId() { return id; }
         @Override public void setId(Long id) { this.id = id; }
         @Override public ParentEntity randomEntity() { return this; }
-        @Override public List<EntityAssociation> associations() {
-            return List.of(EntityAssociation.many("children", ChildEntity.class, "id", "parentId"));
-        }
     }
 
     static class TenantAppEntity implements IIdEntity<Long, TenantAppEntity>, ITenantEntity<Long, TenantAppEntity> {
@@ -274,7 +263,7 @@ class TableMetaRegistrarTest {
         private Long parentId;
         private TreeEntityWithCustomAssociation parent;
         private List<TreeEntityWithCustomAssociation> children;
-        private ChildEntity detail;
+        private transient ChildEntity detail;
 
         @Override public Long getId() { return id; }
         @Override public void setId(Long id) { this.id = id; }
@@ -285,9 +274,6 @@ class TableMetaRegistrarTest {
         @Override public List<TreeEntityWithCustomAssociation> getChildren() { return children; }
         @Override public void setChildren(List<TreeEntityWithCustomAssociation> children) { this.children = children; }
         @Override public TreeEntityWithCustomAssociation randomEntity() { return this; }
-        @Override public List<EntityAssociation> associations() {
-            return List.of(EntityAssociation.one("detail", ChildEntity.class, "id", "parentId"));
-        }
     }
 
     static class RepositoryEntity implements IEntity<RepositoryEntity> {

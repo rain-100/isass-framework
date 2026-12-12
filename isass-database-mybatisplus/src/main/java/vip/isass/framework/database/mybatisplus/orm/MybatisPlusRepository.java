@@ -34,6 +34,7 @@ import vip.isass.framework.common.criteria.type.IOrderByCriteria;
 import vip.isass.framework.common.criteria.type.IPageCriteria;
 import vip.isass.framework.common.entity.IEntity;
 import vip.isass.framework.common.entity.IIdEntity;
+import vip.isass.framework.common.entity.IParentIdEntity;
 import vip.isass.framework.database.core.repository.IRepository;
 import vip.isass.framework.security.data.TrustedReadContext;
 
@@ -41,8 +42,10 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * @author Rain
@@ -266,9 +269,9 @@ public abstract class MybatisPlusRepository<E extends IEntity<E>, C extends ICri
         boolean rootSubmitted = businessFields.stream().anyMatch(field -> writeNull && tracked
                 ? entity.isPropertyPresent(field.getProperty()) : values.get(field.getProperty()) != null);
         if (nullMode == NullValueMode.WRITE_NULL && !rootSubmitted) {
-            boolean associationSubmitted = entity.associations().stream().anyMatch(association ->
-                    tracked && entity.isPropertyPresent(association.property())
-                            && values.get(association.property()) != null);
+            boolean associationSubmitted = entity.relatedData().aliases().stream().anyMatch(entity::isPropertyPresent)
+                    || entity instanceof IParentIdEntity<?, ?>
+                    && (entity.isPropertyPresent("parent") || entity.isPropertyPresent("children"));
             rootSubmitted = !associationSubmitted;
         }
         if (!rootSubmitted) throw new IllegalArgumentException("更新没有可写的主实体业务字段");
@@ -391,7 +394,9 @@ public abstract class MybatisPlusRepository<E extends IEntity<E>, C extends ICri
 
     public List<E> findByWrapper(Wrapper<E> wrapper) {
         if (wrapper instanceof MpjWrapper<E> join) {
-            return mpjMapper().selectJoinList(currentEntityClass(), join);
+            List<E> records = mpjMapper().selectJoinList(currentEntityClass(), join);
+            join.materializeJoinResults(records);
+            return collapseFilterJoinRoots(join, records);
         }
         WrapperUtil.applyDefaultSelectColumns(wrapper, currentEntityClass());
         return this.list(wrapper);
@@ -412,7 +417,12 @@ public abstract class MybatisPlusRepository<E extends IEntity<E>, C extends ICri
 
     private IPage<E> findMybatisPlusPage(IPage<E> page, Wrapper<E> wrapper) {
         if (wrapper instanceof MpjWrapper<E> join) {
-            return mpjMapper().selectJoinPage(page, currentEntityClass(), join);
+            IPage<E> result = mpjMapper().selectJoinPage(page, currentEntityClass(), join);
+            join.materializeJoinResults(result.getRecords());
+            if (join.requiresFilterJoinRootCollapse()) {
+                result.setRecords(collapseFilterJoinRoots(join, result.getRecords()));
+            }
+            return result;
         }
         WrapperUtil.applyDefaultSelectColumns(wrapper, currentEntityClass());
         return this.page(
@@ -420,6 +430,18 @@ public abstract class MybatisPlusRepository<E extends IEntity<E>, C extends ICri
                         page.getCurrent(), page.getSize(), page.searchCount())
                         .setOptimizeCountSql(page.optimizeCountSql()),
                 wrapper);
+    }
+
+    private List<E> collapseFilterJoinRoots(MpjWrapper<E> join, List<E> records) {
+        if (!join.requiresFilterJoinRootCollapse()) return records;
+        String key = TableInfoHelper.getTableInfo(join.getEntityClass()).getKeyProperty();
+        Set<Object> seen = new HashSet<>();
+        List<E> roots = new ArrayList<>();
+        for (E record : records) {
+            Object id = record == null ? null : BeanUtil.getProperty(record, key);
+            if (id == null || seen.add(id)) roots.add(record);
+        }
+        return roots;
     }
 
     @Override

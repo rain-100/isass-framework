@@ -3,7 +3,10 @@
 package vip.isass.framework.nocode.service;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.AfterEach;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 import vip.isass.framework.common.page.Page;
 import vip.isass.framework.common.criteria.ICriteria;
 import vip.isass.framework.common.criteria.EmptyCriteria;
@@ -16,9 +19,14 @@ import vip.isass.framework.common.criteria.field.IIdCriteria;
 import vip.isass.framework.common.criteria.impl.type.FullTypeCriteria;
 import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IIdEntity;
+import vip.isass.framework.common.entity.RelatedData;
 import vip.isass.framework.common.exception.AbsentException;
+import vip.isass.framework.common.support.JsonUtil;
 import vip.isass.framework.database.core.repository.IRepository;
+import vip.isass.framework.entrypoint.PropertyPresenceBinder;
 import vip.isass.framework.nocode.entity.SuperCudReq;
+import vip.isass.framework.nocode.lifecycle.CrudWriteLifecycleContext;
+import vip.isass.framework.nocode.lifecycle.CrudWriteLifecycleListener;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -28,9 +36,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,13 +50,78 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class AssociationCoordinatorTest {
-    private CrudQueryExecutorProvider queryProvider;
+    private AssociationWriteCoordinator writer(Collection<ILocalCrudService<?, ?, ?>> services) {
+        return writer(services, (service, request) -> { });
+    }
+
+    private AssociationWriteCoordinator writer(Collection<ILocalCrudService<?, ?, ?>> services,
+            BiConsumer<ILocalCrudService<?, ?, ?>, SuperCudReq<?, ?, ?>> authorization) {
+        return new AssociationWriteCoordinator(services, authorization, () -> List.of(new Associations()));
+    }
+
+    @Test
+    void originalNestedJsonIsClaimedAndSavedUsingTheRealParentId() {
+        ParentRepository parents = new ParentRepository();
+        ChildRepository children = new ChildRepository();
+        var rootService = new ParentService(parents);
+        var executor = new CrudWriteExecutor(writer(List.of(rootService, new ChildService(children))));
+        Parent root = parseParent("{\"editableChildren\":[{\"name\":\"default\"}]}");
+        assertTrue(root.relatedData().isUnbound("editableChildren"));
+
+        executor.superCud(rootService, SuperCudReq.add(root));
+
+        assertEquals(1, parents.rows.size());
+        assertEquals(root.getId(), children.rows.values().iterator().next().getParentId());
+        assertEquals("default", children.rows.values().iterator().next().getName());
+        assertThrows(IllegalArgumentException.class, () -> executor.superCud(rootService,
+                SuperCudReq.add(parseParent("{\"onlyReadFromQuery\":[{\"name\":\"not writable\"}]}"))));
+        assertEquals(1, children.rows.size());
+    }
+
+    @Test
+    void failedChildLifecycleRollsBackTheOriginalRequestAfterRootInsert() {
+        ParentRepository parents = new ParentRepository();
+        ChildRepository children = new ChildRepository();
+        var rootService = new ParentService(parents);
+        CrudWriteLifecycleListener denyChildAfterRootInsert = new CrudWriteLifecycleListener() {
+            @Override public boolean supports(CrudWriteLifecycleContext<?, ?, ?> context) {
+                return context.entityClass() == Child.class;
+            }
+            @Override public void beforeExecute(CrudWriteLifecycleContext<?, ?, ?> context) {
+                assertEquals(1, parents.rows.size());
+                throw new IllegalStateException("late child business denial");
+            }
+        };
+        var transaction = new AbstractPlatformTransactionManager() {
+            @Override protected Object doGetTransaction() { return new Object(); }
+            @Override protected void doBegin(Object object, TransactionDefinition definition) { }
+            @Override protected void doCommit(DefaultTransactionStatus status) { throw new AssertionError("must not commit"); }
+            @Override protected void doRollback(DefaultTransactionStatus status) { parents.rows.clear(); }
+        };
+        var executor = new CrudWriteExecutor(writer(List.of(rootService, new ChildService(children))), transaction,
+                List.of(denyChildAfterRootInsert));
+        var provider = new CrudWriteExecutorProvider(executor);
+        try {
+            assertThrows(IllegalStateException.class, () -> new TransactionTemplate(transaction).execute(status ->
+                    executor.superCud(rootService, SuperCudReq.add(parseParent("{\"editableChildren\":[{\"name\":\"default\"}]}")))));
+        } finally {
+            provider.destroy();
+        }
+        assertTrue(parents.rows.isEmpty());
+        assertTrue(children.rows.isEmpty());
+    }
+
+    private Parent parseParent(String json) {
+        Parent root = JsonUtil.readValue(json, Parent.class);
+        PropertyPresenceBinder.bind(root, JsonUtil.readValue(json, Object.class));
+        return root;
+    }
 
     @Test
     void directAssociationKeepsExplicitNullModeInsteadOfDroppingOrWideningIt() {
         ChildRepository children = new ChildRepository();
         children.rows.put(10L, new Child(10L, 1L, "old"));
-        var coordinator = new AssociationWriteCoordinator(List.of(new ChildService(children)));
+        var coordinator = writer(List.of(new ChildService(children)));
         Parent parent = new Parent(1L);
         Child clear = new Child(10L, 1L, null);
         clear.markPresentProperty("name");
@@ -58,17 +134,13 @@ class AssociationCoordinatorTest {
         assertEquals(1, children.rows.size());
     }
 
-    @AfterEach
-    void releaseQueryProvider() { if (queryProvider != null) queryProvider.destroy(); }
-
-
     @Test
     void savesAndReplacesSubmittedDirectAssociations() {
         ParentRepository parents = new ParentRepository();
         ChildRepository children = new ChildRepository();
         ParentService parentService = new ParentService(parents);
         ChildService childService = new ChildService(children);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(parentService, childService));
         Parent parent = new Parent(1L);
         Child retained = new Child(10L, 1L, "updated");
@@ -86,12 +158,117 @@ class AssociationCoordinatorTest {
     }
 
     @Test
+    void replaceWithOmittedOrNullAssociationLeavesExistingChildrenAndIgnoresUnsubmittedAlias() {
+        ChildRepository children = new ChildRepository();
+        children.rows.put(10L, new Child(10L, 1L, "existing"));
+        var coordinator = writer(List.of(new ChildService(children)));
+        var options = new ParentCriteria().setUpdateMode(UpdateMode.REPLACE);
+        Parent parent = new Parent(1L);
+        Child preview = new Child(null, null, "query result");
+        // The alias is a real writable association, but populating the shared map does not submit it.
+        parent.relatedData().put("editableChildren", Child.class, EntityAssociation.Kind.MANY, List.of(preview));
+
+        assertFalse(coordinator.onlySubmittedAssociation(parent));
+        coordinator.validateSaveCapabilities(parent, false);
+        coordinator.authorizeGraph(parent, options, false, null);
+        coordinator.afterSave(parent, options, false);
+        parent.submitRelated("editableChildren", null);
+        coordinator.afterSave(parent, options, false);
+        assertEquals(List.of(10L), new ArrayList<>(children.rows.keySet()));
+        assertNull(preview.getParentId());
+
+        Child submitted = new Child(null, null, "explicitly submitted");
+        parent.submitRelated("editableChildren", List.of(submitted));
+        coordinator.afterSave(parent, options, false);
+        assertEquals(1L, submitted.getParentId());
+        assertEquals(List.of(submitted.getId()), new ArrayList<>(children.rows.keySet()));
+    }
+
+    @Test
+    void emptyArrayLeavesChildrenByDefaultAndOnlyClearsOwnedChildrenWithExplicitReplace() {
+        var parents = new ParentRepository();
+        var children = new ChildRepository();
+        parents.rows.put(1L, new Parent(1L));
+        children.rows.put(10L, new Child(10L, 1L, "owned"));
+        children.rows.put(20L, new Child(20L, 2L, "unrelated"));
+        var rootService = new ParentService(parents);
+        var executor = new CrudWriteExecutor(writer(List.of(rootService, new ChildService(children))));
+
+        executor.superCud(rootService, SuperCudReq.update(parseParent("{\"id\":1,\"editableChildren\":[]}")));
+        assertEquals(List.of(10L, 20L), new ArrayList<>(children.rows.keySet()));
+        assertEquals(0, children.queryCount);
+
+        var replace = JsonUtil.readValue("{\"id\":1,\"updateMode\":\"REPLACE\"}", ParentCriteria.class);
+        var explicitNull = parseParent("{\"id\":1,\"editableChildren\":null}");
+        executor.superCud(rootService, SuperCudReq.updateByCriteria(List.of(explicitNull), replace));
+        assertEquals(List.of(10L, 20L), new ArrayList<>(children.rows.keySet()));
+        assertTrue(explicitNull.relatedData().has("editableChildren"));
+        assertNull(explicitNull.relatedData().value("editableChildren"));
+        assertEquals(0, children.queryCount);
+
+        executor.superCud(rootService, SuperCudReq.updateByCriteria(
+                List.of(parseParent("{\"id\":1,\"editableChildren\":[]}")), replace));
+        assertEquals(List.of(20L), new ArrayList<>(children.rows.keySet()));
+    }
+
+    @Test
+    void deniedEmptyReplaceRollsBackAndDoesNotTouchExistingChildren() {
+        var parents = new ParentRepository();
+        var children = new ChildRepository();
+        parents.rows.put(1L, new Parent(1L));
+        children.rows.put(10L, new Child(10L, 1L, "owned"));
+        var rootService = new ParentService(parents);
+        var childService = new ChildService(children);
+        var coordinator = writer(List.of(rootService, childService), (service, request) -> {
+            assertSame(childService, service);
+            assertEquals(List.of(10L), request.deleteIds());
+            throw new SecurityException("target delete denied");
+        });
+        var rolledBack = new AtomicBoolean();
+        var transaction = new AbstractPlatformTransactionManager() {
+            @Override protected Object doGetTransaction() { return new Object(); }
+            @Override protected void doBegin(Object object, TransactionDefinition definition) { }
+            @Override protected void doCommit(DefaultTransactionStatus status) { throw new AssertionError("must not commit"); }
+            @Override protected void doRollback(DefaultTransactionStatus status) { rolledBack.set(true); }
+        };
+
+        assertThrows(SecurityException.class, () -> new TransactionTemplate(transaction).execute(status ->
+                new CrudWriteExecutor(coordinator).superCud(rootService, SuperCudReq.updateByCriteria(
+                        List.of(parseParent("{\"id\":1,\"editableChildren\":[]}")),
+                        new ParentCriteria().setId(1L).setUpdateMode(UpdateMode.REPLACE)))));
+        assertTrue(rolledBack.get());
+        assertEquals(List.of(10L), new ArrayList<>(children.rows.keySet()));
+    }
+
+    @Test
+    void rejectsSubmissionOfReadOnlyNamedAssociationBeforeAnyNestedOrRootWrite() {
+        ParentRepository parents = new ParentRepository();
+        ParentService rootService = new ParentService(parents);
+        ChildRepository children = new ChildRepository();
+        var coordinator = writer(List.of(rootService, new ChildService(children)));
+        var root = new Parent(1L);
+        var submitted = List.of(new Child(null, null, "must not be saved"));
+
+        var typed = new Parent(1L);
+        typed.submitRelated("inspectionChildren", submitted);
+        assertThrows(IllegalArgumentException.class, () ->
+                new CrudWriteExecutor(coordinator).superCud(rootService, SuperCudReq.update(typed)));
+        root.setInspectionChildren(submitted);
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> new CrudWriteExecutor(coordinator).superCud(rootService, SuperCudReq.update(root)));
+
+        assertTrue(error.getMessage().contains("inspectionChildren"));
+        assertTrue(parents.rows.isEmpty());
+        assertTrue(children.rows.isEmpty());
+    }
+
+    @Test
     void associationWritesAreAllowedByTargetOperationAuthorization() {
         ChildRepository children = new ChildRepository();
         children.rows.put(10L, new Child(10L, 1L, "old"));
         ChildService childService = new ChildService(children);
         List<String> operations = new ArrayList<>();
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(childService), (service, request) -> {
                     assertSame(childService, service);
                     if (!request.addEntities().isEmpty()) {
@@ -120,7 +297,7 @@ class AssociationCoordinatorTest {
             ChildRepository children = new ChildRepository();
             children.rows.put(10L, new Child(10L, 1L, "old"));
             ParentService parentService = new ParentService(parents);
-            AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+            AssociationWriteCoordinator coordinator = writer(
                     List.of(parentService, new ChildService(children)), (service, request) -> {
                         if (denyCreate && !request.addEntities().isEmpty()
                                 || !denyCreate && !request.updateEntities().isEmpty()) {
@@ -147,7 +324,7 @@ class AssociationCoordinatorTest {
         children.rows.put(10L, new Child(10L, 1L, "retained"));
         children.rows.put(11L, new Child(11L, 1L, "removed"));
         ParentService parentService = new ParentService(parents);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(parentService, new ChildService(children)), (service, request) -> {
                     if (!request.deleteIds().isEmpty()) {
                         throw new SecurityException("target delete denied");
@@ -170,7 +347,7 @@ class AssociationCoordinatorTest {
         Detail stored = new Detail(100L, "unchanged");
         stored.setParentId(1L);
         details.rows.put(100L, stored);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(new DetailService(details)), (service, request) -> {
                     throw new SecurityException("no target mutation permission");
                 });
@@ -193,7 +370,7 @@ class AssociationCoordinatorTest {
         Detail existing = new Detail(100L, "old");
         existing.setParentId(1L);
         details.rows.put(existing.getId(), existing);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(new ParentService(parents), new DetailService(details)));
         Parent parent = new Parent(1L);
         Detail submitted = new Detail(null, "updated");
@@ -202,8 +379,8 @@ class AssociationCoordinatorTest {
         coordinator.afterSave(parent, null, false);
 
         assertEquals(100L, submitted.getId());
-        assertEquals(1L, submitted.getParentId());
-        assertSame(submitted, details.rows.get(100L));
+        assertNull(submitted.getParentId()); // Existing owner's foreign key is validated, not re-submitted.
+        assertEquals(1L, details.rows.get(100L).getParentId());
         assertEquals("updated", details.rows.get(100L).getName());
     }
 
@@ -213,20 +390,20 @@ class AssociationCoordinatorTest {
         ChildRepository children = new ChildRepository();
         children.rows.put(10L, new Child(10L, 1L, "old"));
         ParentService parentService = new ParentService(parents);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(parentService, new ChildService(children)));
         Parent submitted = new Parent(null);
         submitted.setChildren(List.of(new Child(10L, null, "new")));
 
         var result = new CrudWriteExecutor(coordinator).superCud(parentService,
-                vip.isass.framework.nocode.entity.SuperCudReq.updateByCriteria(
+                SuperCudReq.updateByCriteria(
                         List.of(submitted), new ParentCriteria().setId(1L)));
 
         assertEquals(1, result.updatedCount());
         assertEquals(1L, children.rows.get(10L).getParentId());
         assertEquals("new", children.rows.get(10L).getName());
         assertThrows(IllegalArgumentException.class, () -> new CrudWriteExecutor(coordinator).superCud(parentService,
-                vip.isass.framework.nocode.entity.SuperCudReq.updateByCriteria(
+                SuperCudReq.updateByCriteria(
                         List.of(submitted), new ParentCriteria().equals("profile", null))));
     }
 
@@ -236,7 +413,7 @@ class AssociationCoordinatorTest {
         ChildRepository children = new ChildRepository();
         children.rows.put(10L, new Child(10L, 1L, "old"));
         ParentService parentService = new ParentService(parents);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(parentService, new ChildService(children)));
         Parent submitted = new Parent(null);
         submitted.setChildren(List.of(new Child(10L, null, "new")));
@@ -261,7 +438,7 @@ class AssociationCoordinatorTest {
         profile.setParentId(1L);
         details.rows.put(100L, profile);
         ParentService parentService = new ParentService(parents);
-        AssociationWriteCoordinator coordinator = new AssociationWriteCoordinator(
+        AssociationWriteCoordinator coordinator = writer(
                 List.of(parentService, new ChildService(children), new DetailService(details)));
 
         coordinator.beforeDelete(parentService, List.of(1L));
@@ -270,154 +447,18 @@ class AssociationCoordinatorTest {
         assertEquals(List.of(100L), new ArrayList<>(details.rows.keySet()));
     }
 
-    @Test
-    void loadsRequestedAssociationsInOneTargetQuery() {
-        ParentRepository parents = new ParentRepository();
-        ChildRepository children = new ChildRepository();
-        children.rows.put(10L, new Child(10L, 1L, "one"));
-        children.rows.put(20L, new Child(20L, 2L, "two"));
-        AssociationQueryCoordinator coordinator = new AssociationQueryCoordinator(List.of(
-                new ParentService(parents), new ChildService(children)));
-        queryProvider = new CrudQueryExecutorProvider(new CrudQueryExecutor(coordinator, List.of()));
-        Parent first = new Parent(1L);
-        Parent second = new Parent(2L);
-        ParentCriteria criteria = new ParentCriteria().loadRelated("children");
-
-        coordinator.populate(List.of(first, second), criteria);
-
-        assertEquals(List.of(10L), first.getChildren().stream().map(Child::getId).toList());
-        assertEquals(List.of(20L), second.getChildren().stream().map(Child::getId).toList());
-        assertEquals(1, children.queryCount);
-    }
-
-    @Test
-    void loadsExplicitNestedPathAndAutomaticallyLoadsItsParentPath() {
-        ParentRepository parents = new ParentRepository();
-        ChildRepository children = new ChildRepository();
-        DetailRepository details = new DetailRepository();
-        Child firstChild = new Child(10L, 1L, "one");
-        firstChild.setDetailId(100L);
-        Child secondChild = new Child(20L, 2L, "two");
-        secondChild.setDetailId(200L);
-        children.rows.put(10L, firstChild);
-        children.rows.put(20L, secondChild);
-        details.rows.put(100L, new Detail(100L, "first detail"));
-        details.rows.put(200L, new Detail(200L, "second detail"));
-        AssociationQueryCoordinator coordinator = new AssociationQueryCoordinator(List.of(
-                new ParentService(parents), new ChildService(children), new DetailService(details)));
-        queryProvider = new CrudQueryExecutorProvider(new CrudQueryExecutor(coordinator, List.of()));
-        Parent first = new Parent(1L);
-        Parent second = new Parent(2L);
-        ParentCriteria criteria = new ParentCriteria()
-                .loadRelated("children", new ChildCriteria().loadRelated("detail"));
-
-        coordinator.populate(List.of(first, second), criteria);
-
-        assertEquals(List.of(10L), first.getChildren().stream().map(Child::getId).toList());
-        assertEquals("first detail", first.getChildren().iterator().next().getDetail().getName());
-        assertEquals(List.of(20L), second.getChildren().stream().map(Child::getId).toList());
-        assertEquals("second detail", second.getChildren().iterator().next().getDetail().getName());
-        assertEquals(1, children.queryCount);
-        assertEquals(1, details.queryCount);
-    }
-
-    @Test
-    void reusesOneCriteriaAndInNodeAcrossBatchesWithoutReplacingBusinessFilters() {
-        ChildRepository children = mock(ChildRepository.class);
-        AssociationQueryCoordinator coordinator = new AssociationQueryCoordinator(List.of(
-                new ParentService(new ParentRepository()), new ChildService(children)));
-        queryProvider = new CrudQueryExecutorProvider(new CrudQueryExecutor(coordinator, List.of()));
-        ChildCriteria filters = new ChildCriteria().in("parentId", List.of(1L, 1001L))
-                .orEquals("name", "special").setReturnField("name");
-        List<WhereCondition> business = filters.getWhereConditions();
-        ParentCriteria query = new ParentCriteria().loadRelated("children", filters);
-        List<Parent> parents = LongStream.rangeClosed(1, 1001).mapToObj(Parent::new).toList();
-        AtomicReference<WhereCondition> batchNode = new AtomicReference<>();
-        List<Integer> batchSizes = new ArrayList<>();
-        List<Child> rows = List.of(new Child(10L, 1L, "one"), new Child(11L, 1L, "two"),
-                new Child(20L, 2L, "excluded"), new Child(30L, 1001L, "last"));
-        when(children.findPageByCriteria(any())).thenAnswer(invocation -> {
-            assertSame(filters, invocation.getArgument(0));
-            assertEquals(2, filters.getWhereConditions().size());
-            assertSame(business, filters.getWhereConditions().getFirst().getChildren());
-            assertEquals(List.of(1L, 1001L), business.getFirst().getValue());
-            WhereCondition in = filters.getWhereConditions().getLast();
-            if (batchNode.get() == null) batchNode.set(in);
-            else assertSame(batchNode.get(), in);
-            Collection<?> ids = (Collection<?>) in.getValue();
-            if (filters.getPageNum() == 1L) batchSizes.add(ids.size());
-            Collection<?> allowedIds = (Collection<?>) business.getFirst().getValue();
-            List<Child> matched = rows.stream().filter(row -> ids.contains(row.getParentId()))
-                    .filter(row -> allowedIds.contains(row.getParentId()) || "special".equals(row.getName()))
-                    .skip(filters.getPageNum() - 1).limit(1).toList();
-            // 模拟 ORM 把页大小缩小为 1；同一批必须读取多页。
-            return Page.of(matched, filters.getPageNum(), 1, 0);
-        });
-
-        coordinator.prepare(query);
-        coordinator.populate(parents, query);
-        assertEquals(List.of(1000, 1), batchSizes);
-        assertEquals(List.of(10L, 11L), parents.getFirst().getChildren().stream().map(Child::getId).toList());
-        assertTrue(parents.get(1).getChildren().isEmpty());
-        assertEquals(List.of(30L), parents.getLast().getChildren().stream().map(Child::getId).toList());
-        assertSame(business, filters.getWhereConditions());
-        assertEquals(20L, filters.getPageSize());
-        assertEquals(1L, filters.getPageNum());
-        assertTrue(filters.getSearchCountFlag());
-        assertTrue(filters.getReturnFields().containsAll(List.of("name", "id", "parentId")));
-
-        // 同一请求再次执行，不带前一批 ID，也不会把内部分页误判为业务分页。
-        batchNode.set(null);
-        coordinator.prepare(query);
-        coordinator.populate(List.of(parents.getFirst()), query);
-        assertEquals(List.of(1000, 1, 1), batchSizes);
-        assertEquals(2, parents.getFirst().getChildren().size());
-        assertSame(business, filters.getWhereConditions());
-    }
-
-    @Test
-    void failedBatchCleansOnlyTemporaryStateAndMaterializesEmptyCriteriaOnce() {
-        ChildRepository children = mock(ChildRepository.class);
-        AssociationQueryCoordinator coordinator = new AssociationQueryCoordinator(List.of(
-                new ParentService(new ParentRepository()), new ChildService(children)));
-        queryProvider = new CrudQueryExecutorProvider(new CrudQueryExecutor(coordinator, List.of()));
-        ParentCriteria query = new ParentCriteria().loadRelated("children", EmptyCriteria.of(Child.class));
-        AtomicBoolean fail = new AtomicBoolean(true);
-        AtomicReference<ChildCriteria> executing = new AtomicReference<>();
-        when(children.findPageByCriteria(any())).thenAnswer(invocation -> {
-            ChildCriteria criteria = invocation.getArgument(0);
-            if (executing.get() == null) executing.set(criteria);
-            else assertSame(executing.get(), criteria);
-            if (fail.getAndSet(false)) {
-                criteria.equals("name", "retained");
-                throw new IllegalStateException("storage unavailable");
-            }
-            return Page.of(List.of(new Child(10L, 1L, "retained")), 1, 1000, 0);
-        });
-        Parent parent = new Parent(1L);
-        assertThrows(IllegalStateException.class, () -> coordinator.populate(List.of(parent), query));
-        ChildCriteria filters = executing.get();
-        assertSame(filters, query.getLoadRelated().getFirst().getCriteria());
-        assertEquals("retained", filters.getEquals("name"));
-        assertEquals(1, filters.getWhereConditions().size());
-        assertEquals(Condition.Compare.EQUAL, filters.getWhereConditions().getFirst().getCondition());
-        assertEquals(20L, filters.getPageSize());
-        coordinator.prepare(query);
-        coordinator.populate(List.of(parent), query);
-        assertEquals(List.of(10L), parent.getChildren().stream().map(Child::getId).toList());
-        filters.setPageSize(50L);
-        assertThrows(IllegalArgumentException.class, () -> coordinator.prepare(query));
-    }
-
     static final class Parent implements IIdEntity<Long, Parent> {
+        private final transient RelatedData relatedData = new RelatedData();
         private Long id;
         private Collection<Child> children;
+        private Collection<Child> inspectionChildren;
         private Detail profile;
 
         Parent() { }
         Parent(Long id) { this.id = id; }
         @Override public Long getId() { return id; }
         @Override public void setId(Long id) { this.id = id; }
+        @Override public RelatedData relatedData() { return relatedData; }
         public Collection<Child> getChildren() { return children; }
         public void setChildren(Collection<Child> children) {
             this.children = children;
@@ -428,13 +469,12 @@ class AssociationCoordinatorTest {
             this.profile = profile;
             markPresentProperty("profile");
         }
-        @Override public List<EntityAssociation> associations() {
-            return List.of(
-                    EntityAssociation.many("children", Child.class,
-                            "id", "parentId", true),
-                    EntityAssociation.one("profile", Detail.class,
-                            "id", "parentId", false)
-            );
+        public Collection<Child> getInspectionChildren() {
+            return inspectionChildren;
+        }
+        public void setInspectionChildren(Collection<Child> inspectionChildren) {
+            this.inspectionChildren = inspectionChildren;
+            markPresentProperty("inspectionChildren");
         }
     }
 
@@ -462,9 +502,19 @@ class AssociationCoordinatorTest {
         public void setDetailId(Long detailId) { this.detailId = detailId; }
         public Detail getDetail() { return detail; }
         public void setDetail(Detail detail) { this.detail = detail; }
-        @Override public List<EntityAssociation> associations() {
-            return List.of(EntityAssociation.one("detail", Detail.class,
-                    "detailId", "id", false));
+    }
+
+    private static final class Associations implements CrudWriteLifecycleListener {
+        @Override
+        public List<EntityAssociation> writeAssociations(Class<?> sourceType) {
+            if (sourceType == Parent.class) return List.of(
+                    EntityAssociation.many("children", Child.class, "id", "parentId", true).writable(),
+                    EntityAssociation.many("editableChildren", Child.class, "id", "parentId").writable(),
+                    EntityAssociation.one("profile", Detail.class, "id", "parentId").writable(),
+                    EntityAssociation.many("inspectionChildren", Child.class, "id", "parentId"));
+            if (sourceType == Child.class) return List.of(
+                    EntityAssociation.one("detail", Detail.class, "detailId", "id").writable());
+            return List.of();
         }
     }
 
@@ -516,6 +566,11 @@ class AssociationCoordinatorTest {
 
     static final class ParentRepository implements IRepository<Parent, ParentCriteria> {
         private final Map<Long, Parent> rows = new LinkedHashMap<>();
+        @Override public boolean add(Parent entity) {
+            if (entity.getId() == null) entity.setId(1L);
+            rows.put(entity.getId(), entity);
+            return true;
+        }
         @Override public Parent getEntityByIdForUpdate(Serializable id) {
             return Objects.equals(id, 1L) ? new Parent(1L) : null;
         }
@@ -542,8 +597,11 @@ class AssociationCoordinatorTest {
         }
 
         @Override public boolean updateById(Child entity) {
-            if (!rows.containsKey(entity.getId())) return false;
-            rows.put(entity.getId(), entity);
+            Child stored = rows.get(entity.getId());
+            if (stored == null) return false;
+            stored.setName(entity.getName());
+            if (entity.getParentId() != null) stored.setParentId(entity.getParentId());
+            if (entity.getDetailId() != null) stored.setDetailId(entity.getDetailId());
             return true;
         }
 
@@ -616,8 +674,10 @@ class AssociationCoordinatorTest {
         }
 
         @Override public boolean updateById(Detail entity) {
-            if (!rows.containsKey(entity.getId())) return false;
-            rows.put(entity.getId(), entity);
+            Detail stored = rows.get(entity.getId());
+            if (stored == null) return false;
+            stored.setName(entity.getName());
+            if (entity.getParentId() != null) stored.setParentId(entity.getParentId());
             return true;
         }
 

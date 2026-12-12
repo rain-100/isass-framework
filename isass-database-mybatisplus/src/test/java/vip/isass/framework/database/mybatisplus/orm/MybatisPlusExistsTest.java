@@ -17,10 +17,12 @@ import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import vip.isass.framework.common.criteria.ICriteria;
+import vip.isass.framework.common.criteria.JoinCondition;
+import vip.isass.framework.common.criteria.impl.type.Condition;
 import vip.isass.framework.common.criteria.impl.type.FullTypeCriteria;
 import vip.isass.framework.common.criteria.impl.type.WhereConditionCriteria;
-import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IIdEntity;
+import vip.isass.framework.common.entity.RelatedData;
 
 import java.util.Collections;
 import java.util.List;
@@ -44,6 +46,23 @@ class MybatisPlusExistsTest {
                 new MybatisConfiguration(), "exists-test");
         assistant.setCurrentNamespace(ProbeMapper.class.getName());
         TableInfoHelper.initTableInfo(assistant, Probe.class);
+    }
+
+    @Test
+    void filterOnlyJoinKeepsOneResultPerExistingRootForPageAndList() {
+        ProbeRepository<ProbeCriteria> repository = new ProbeRepository<>();
+        Probe first = new Probe();
+        first.setId(1L);
+        Probe alreadySeen = new Probe();
+        alreadySeen.setId(1L);
+        Probe second = new Probe();
+        second.setId(2L);
+        repository.results = List.of(first, alreadySeen, second);
+        ProbeCriteria criteria = new ProbeCriteria().innerJoin(new JoinCondition()
+                .setTargetCriteria(new ProbeCriteria()).setSourceProperty("id").setTargetProperty("id")
+                .setCondition(Condition.Compare.EQUAL).setFilterOnlyFlag(true));
+        assertEquals(List.of(first, second), repository.findPageByCriteria(criteria).getRecords());
+        assertEquals(List.of(first, second), repository.findByCriteria(criteria));
     }
 
     @Test
@@ -138,11 +157,11 @@ class MybatisPlusExistsTest {
         private Long createUserId;
 
         @TableField(exist = false)
-        private List<Probe> related;
+        private final transient RelatedData carrier = new RelatedData();
 
         @Override
-        public List<EntityAssociation> associations() {
-            return List.of(EntityAssociation.many("related", Probe.class, "id", "id"));
+        public RelatedData relatedData() {
+            return carrier;
         }
 
         @Override
@@ -180,6 +199,7 @@ class MybatisPlusExistsTest {
                 Wrapper<Probe> queryWrapper = invocation.getArgument(2);
                 return page(queryPage, queryWrapper);
             }).when(baseMapper).selectJoinPage(any(IPage.class), eq(Probe.class), any());
+            doAnswer(invocation -> results).when(baseMapper).selectJoinList(eq(Probe.class), any());
         }
 
         @Override

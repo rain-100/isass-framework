@@ -11,7 +11,11 @@ import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IEntity;
 import vip.isass.framework.common.entity.IIdEntity;
 import vip.isass.framework.common.entity.IParentIdEntity;
+import vip.isass.framework.common.entity.IVersionEntity;
+import vip.isass.framework.common.entity.RelatedData;
+import vip.isass.framework.entrypoint.PropertyPresenceBinder;
 import vip.isass.framework.nocode.entity.SuperCudReq;
+import vip.isass.framework.nocode.lifecycle.CrudWriteLifecycleListener;
 
 import java.beans.Introspector;
 import java.beans.IntrospectionException;
@@ -30,6 +34,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 
 /**
  * Saves declared entity graphs, including fixed predicates and directional cascade deletion.
@@ -39,6 +44,7 @@ public final class AssociationWriteCoordinator {
     private final Map<Class<?>, ILocalCrudService<?, ?, ?>> services;
     private final ThreadLocal<Integer> nesting = ThreadLocal.withInitial(() -> 0);
     private final BiConsumer<ILocalCrudService<?, ?, ?>, SuperCudReq<?, ?, ?>> authorizer;
+    private final Supplier<List<CrudWriteLifecycleListener>> lifecycle;
 
     public AssociationWriteCoordinator(Collection<ILocalCrudService<?, ?, ?>> localServices) {
         this(localServices, (service, request) -> { });
@@ -46,12 +52,74 @@ public final class AssociationWriteCoordinator {
 
     public AssociationWriteCoordinator(Collection<ILocalCrudService<?, ?, ?>> localServices,
                                       BiConsumer<ILocalCrudService<?, ?, ?>, SuperCudReq<?, ?, ?>> authorizer) {
+        this(localServices, authorizer, List::of);
+    }
+
+    public AssociationWriteCoordinator(Collection<ILocalCrudService<?, ?, ?>> localServices,
+                                      BiConsumer<ILocalCrudService<?, ?, ?>, SuperCudReq<?, ?, ?>> authorizer,
+                                      Supplier<List<CrudWriteLifecycleListener>> lifecycle) {
         Map<Class<?>, ILocalCrudService<?, ?, ?>> indexed = new LinkedHashMap<>();
         for (ILocalCrudService<?, ?, ?> service : localServices) {
             indexed.put(CrudServiceTypeResolver.resolveEntityClass(service.getClass()), service);
         }
         services = Map.copyOf(indexed);
         this.authorizer = authorizer;
+        this.lifecycle = lifecycle;
+    }
+
+    /** Ask the owning service lifecycle for trusted write rules; never infer table names from request JSON. */
+    public List<EntityAssociation> writeAssociations(Class<?> sourceType) {
+        Map<String, EntityAssociation> rules = new LinkedHashMap<>();
+        for (var listener : lifecycle.get()) {
+            for (var rule : listener.writeAssociations(sourceType)) {
+                RelatedData.requireValidAlias(rule.property());
+                if (rule.cascadeDelete() && (!rule.nestedWrite() || !"id".equals(rule.localField()))) {
+                    throw new IllegalStateException("级联必须由主实体 ID 指向下游子项: " + rule.property());
+                }
+                if (rules.putIfAbsent(rule.property(), rule) != null) {
+                    throw new IllegalStateException("多个写入生命周期认领同一个关联: " + sourceType.getSimpleName() + "." + rule.property());
+                }
+            }
+        }
+        if (IParentIdEntity.class.isAssignableFrom(sourceType)) {
+            var type = sourceType.asSubclass(IEntity.class);
+            addTreeRules(rules, type);
+        }
+        return List.copyOf(rules.values());
+    }
+
+    /** Also used by the outer operation-authorizer, before transport values have been claimed. */
+    public boolean onlySubmittedAssociation(IEntity<?> source) {
+        Set<String> writable = writeAssociations(source.getClass()).stream().filter(EntityAssociation::nestedWrite)
+                .map(EntityAssociation::property).collect(Collectors.toSet());
+        return source.presentProperties().stream().anyMatch(writable::contains)
+                && source.presentProperties().stream().allMatch(property -> "id".equals(property)
+                        || source instanceof IVersionEntity<?> && "version".equals(property) || writable.contains(property));
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void addTreeRules(Map<String, EntityAssociation> rules, Class<? extends IEntity> sourceType) {
+        Class<? extends IEntity<?>> type = (Class) sourceType;
+        rules.putIfAbsent("parent", EntityAssociation.one("parent", type, "parentId", "id").writable());
+        rules.putIfAbsent("children", EntityAssociation.many("children", type, "id", "parentId").writable());
+    }
+
+    private void bindSubmitted(IEntity<?> source, List<EntityAssociation> rules) {
+        for (String property : source.relatedData().aliases()) {
+            if (!source.isPropertyPresent(property)) continue;
+            EntityAssociation rule = rules.stream().filter(value -> value.property().equals(property)).findFirst().orElse(null);
+            if (rule == null || !rule.nestedWrite()) throw unsupported(source, property);
+            PropertyPresenceBinder.claimAssociation(source, rule);
+        }
+        for (var rule : rules) {
+            if (!rule.nestedWrite() && source.isPropertyPresent(rule.property())) throw unsupported(source, rule.property());
+        }
+    }
+
+
+    private static IllegalArgumentException unsupported(IEntity<?> source, String property) {
+        return new IllegalArgumentException("字段未被 NoCode 生命周期认领或不支持嵌套写入: "
+                + source.getClass().getSimpleName() + "." + property);
     }
 
     public boolean active() {
@@ -64,18 +132,24 @@ public final class AssociationWriteCoordinator {
 
     /** Check ID-dependent nested writes before inserting or updating any aggregate row. */
     public void validateSaveCapabilities(IEntity<?> source, boolean creating) {
-        validateSaveCapabilities(source, creating, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+        validateSaveCapabilities(source, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
     }
 
-    private void validateSaveCapabilities(IEntity<?> source, boolean creating, Set<Object> path, int depth) {
+    private void validateSaveCapabilities(IEntity<?> source, Set<Object> path, int depth) {
         if (depth > 32 || !path.add(source)) {
             throw new IllegalArgumentException("关联写入存在循环或超过最大深度 32");
         }
         try {
-            for (EntityAssociation association : source.associations()) {
-                Object value = read(source, association.property());
-                if (!submitted(source, association, value, creating)) {
+            List<EntityAssociation> rules = writeAssociations(source.getClass());
+            bindSubmitted(source, rules);
+            for (EntityAssociation association : rules) {
+                Object value = AssociationSupport.submittedValue(source, association.property());
+                if (value == null) {
                     continue;
+                }
+                if (association.kind() == EntityAssociation.Kind.MANY && !(value instanceof Collection<?>)
+                        || association.kind() == EntityAssociation.Kind.ONE && !(value instanceof IEntity<?>)) {
+                    throw new IllegalArgumentException("关联对象数量不匹配: " + association.property());
                 }
                 CrudIdSupport.requireIdEntity(source, "关联写入");
                 CrudIdSupport.requireIdEntityType(association.targetType(), "关联写入目标");
@@ -95,7 +169,7 @@ public final class AssociationWriteCoordinator {
                             throw new IllegalArgumentException("关联固定条件不允许修改: " + field);
                         }
                     });
-                    validateSaveCapabilities((IEntity<?>) target, id(target) == null, path, depth + 1);
+                    validateSaveCapabilities((IEntity<?>) target, path, depth + 1);
                 }
             }
         } finally {
@@ -114,10 +188,11 @@ public final class AssociationWriteCoordinator {
     public void beforeSave(IEntity<?> source, boolean creating, Serializable updateRootId,
                            IUpdateCriteria<?> criteria) {
         if (!active()) return;
-        validateTreeParent(source, updateRootId);
-        for (EntityAssociation association : source.associations()) {
-            Object submitted = read(source, association.property());
-            if (!submitted(source, association, submitted, creating)
+        validateTreeParent(source, creating ? null : updateRootId);
+        for (EntityAssociation association : writeAssociations(source.getClass())) {
+            if (!association.nestedWrite()) continue;
+            Object submitted = AssociationSupport.submittedValue(source, association.property());
+            if (submitted == null
                     || association.kind() != EntityAssociation.Kind.ONE
                     || "id".equals(association.localField()) || !"id".equals(association.targetField())) {
                 continue;
@@ -176,9 +251,10 @@ public final class AssociationWriteCoordinator {
                           Serializable updateRootId) {
         if (!active()) return;
         UpdateMode mode = criteria == null ? UpdateMode.MERGE : criteria.resolveUpdateMode();
-        for (EntityAssociation association : source.associations()) {
-            Object submitted = read(source, association.property());
-            if (!submitted(source, association, submitted, creating)
+        for (EntityAssociation association : writeAssociations(source.getClass())) {
+            if (!association.nestedWrite()) continue;
+            Object submitted = AssociationSupport.submittedValue(source, association.property());
+            if (submitted == null
                     || !"id".equals(association.localField())) continue;
             Object sourceKey = !creating && updateRootId != null
                     ? updateRootId : read(source, association.localField());
@@ -188,8 +264,8 @@ public final class AssociationWriteCoordinator {
             Set<Serializable> submittedIds = new LinkedHashSet<>();
             ILocalCrudService targetService = targetService(association);
             for (Object target : targets) {
-                AssociationSupport.constrain((IEntity<?>) target, association, sourceKey);
                 Serializable targetId = resolveTargetId(target, association, targetService, sourceKey);
+                AssociationSupport.constrain((IEntity<?>) target, association, sourceKey, targetId == null);
                 if (targetId == null) {
                     authorizer.accept(targetService, SuperCudReq.add((IEntity<?>) target));
                     nested(() -> targetService.create((IIdEntity) target));
@@ -266,11 +342,6 @@ public final class AssociationWriteCoordinator {
         return targetId;
     }
 
-    private boolean submitted(IEntity<?> source, EntityAssociation association,
-                              Object value, boolean creating) {
-        return value != null && (creating || source.isPropertyPresent(association.property()));
-    }
-
     /**
      * Pre-authorizes all descendant changes before the first write in a submitted graph.
      */
@@ -278,9 +349,10 @@ public final class AssociationWriteCoordinator {
     public void authorizeGraph(IEntity<?> source, IUpdateCriteria<?> criteria,
                                boolean creating, Serializable updateRootId) {
         Object sourceKey = updateRootId == null ? id(source) : updateRootId;
-        for (EntityAssociation association : source.associations()) {
-            Object value = read(source, association.property());
-            if (!submitted(source, association, value, creating)) {
+        for (EntityAssociation association : writeAssociations(source.getClass())) {
+            if (!association.nestedWrite()) continue;
+            Object value = AssociationSupport.submittedValue(source, association.property());
+            if (value == null) {
                 continue;
             }
             ILocalCrudService service = targetService(association);
@@ -288,8 +360,8 @@ public final class AssociationWriteCoordinator {
             for (Object raw : association.kind() == EntityAssociation.Kind.MANY ? collection(value) : List.of(value)) {
                 IEntity<?> target = (IEntity<?>) raw;
                 if ("id".equals(association.localField()) && sourceKey != null) {
-                    AssociationSupport.constrain(target, association, sourceKey);
                     resolveTargetId(target, association, service, sourceKey);
+                    AssociationSupport.constrain(target, association, sourceKey, id(target) == null);
                 }
                 Serializable targetId = (Serializable) id(target);
                 Object stored = targetId == null ? null : service.getRepository().getEntityById(targetId);
@@ -326,10 +398,10 @@ public final class AssociationWriteCoordinator {
     private boolean changed(IEntity<?> target, Object stored) {
         return target.presentProperties().stream()
                 .filter(property -> !"id".equals(property))
-                .anyMatch(property -> target.associations().stream()
-                        .anyMatch(association -> association.property().equals(property)
-                                && read(target, property) != null)
-                        || !Objects.equals(read(target, property), read(stored, property)));
+                .anyMatch(property -> writeAssociations(target.getClass()).stream()
+                        .anyMatch(association -> association.property().equals(property))
+                        ? AssociationSupport.submittedValue(target, property) != null
+                        : !Objects.equals(read(target, property), read(stored, property)));
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -349,7 +421,7 @@ public final class AssociationWriteCoordinator {
     }
 
     public void beforeDelete(ILocalCrudService<?, ?, ?> sourceService, Collection<? extends Serializable> ids) {
-        if (!active() || ids.isEmpty()) return;
+        if (!active() || ids.isEmpty() || !hasCascade(CrudServiceTypeResolver.resolveEntityClass(sourceService.getClass()))) return;
         List<Serializable> batch = new ArrayList<>(500);
         for (Serializable id : ids) {
             batch.add(id);
@@ -363,26 +435,24 @@ public final class AssociationWriteCoordinator {
 
     @SuppressWarnings({"rawtypes", "unchecked"})
     private void cascadeRootBatch(ILocalCrudService<?, ?, ?> sourceService, List<Serializable> ids) {
-        Object sourceCriteria = sourceService.newCriteria();
-        ((IWhereConditionCriteria) sourceCriteria).in("id", ids);
-        List<?> sources = sourceService.getRepository().findByCriteria(
-                (ICriteria) sourceCriteria);
-        if (sources.isEmpty()) return;
-        IEntity<?> first = (IEntity<?>) sources.getFirst();
-        for (EntityAssociation association : first.associations()) {
+        ILocalCrudService raw = sourceService;
+        for (Serializable id : ids) {
+            IEntity<?> locked = (IEntity<?>) raw.getRepository().getEntityByIdForUpdate(id);
+            if (locked == null) throw new IllegalArgumentException("级联删除的主记录不存在: " + id);
+            lifecycle.get().forEach(listener -> listener.validateLockedDelete(locked));
+        }
+        for (EntityAssociation association : writeAssociations(CrudServiceTypeResolver.resolveEntityClass(sourceService.getClass()))) {
             if (!association.cascadeDelete()) continue;
-            Set<Object> keys = new LinkedHashSet<>();
-            for (Object source : sources) {
-                Object key = read(source, association.localField());
-                if (key != null) keys.add(key);
-            }
-            if (keys.isEmpty()) continue;
             ILocalCrudService targetService = targetService(association);
             Object targetCriteria = targetService.newCriteria();
-            ((IWhereConditionCriteria) targetCriteria).in(association.targetField(), keys);
+            ((IWhereConditionCriteria) targetCriteria).in(association.targetField(), ids);
             AssociationSupport.fixedValues(association).forEach(((IWhereConditionCriteria) targetCriteria)::equals);
             deleteSelected(targetService, (ICriteria) targetCriteria);
         }
+    }
+
+    public boolean hasCascade(Class<?> sourceType) {
+        return writeAssociations(sourceType).stream().anyMatch(EntityAssociation::cascadeDelete);
     }
 
     @SuppressWarnings("rawtypes")

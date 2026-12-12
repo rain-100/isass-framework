@@ -76,14 +76,25 @@ public class NocodeAutoConfiguration {
 
     @Bean
     public AssociationQueryCoordinator associationQueryCoordinator(
-            List<ILocalCrudService<?, ?, ?>> services) {
-        return new AssociationQueryCoordinator(services);
+            List<ILocalCrudService<?, ?, ?>> services,
+            ObjectProvider<ServiceDefinitionRegistry> definitions,
+            ObjectProvider<NocodePermissionEvaluator> evaluators,
+            ObjectProvider<AssociationWriteCoordinator> writeCoordinator) {
+        return new AssociationQueryCoordinator(services, () -> context -> {
+            var definition = definitions.getObject().require(context.service(), context.context(), context.resource());
+            if (!definition.localImplementation() || definition.operations().stream()
+                    .noneMatch(operation -> operation.nocode() && "page".equals(operation.operationName()))) {
+                throw new IllegalArgumentException("动态关联目标未注册本地 NoCode page 入口");
+            }
+            evaluators.getObject().check(context);
+        }, source -> writeCoordinator.getObject().writeAssociations(source));
     }
 
     @Bean
     public AssociationWriteCoordinator associationWriteCoordinator(
             List<ILocalCrudService<?, ?, ?>> services,
-            ObjectProvider<NocodePermissionEvaluator> evaluators) {
+            ObjectProvider<NocodePermissionEvaluator> evaluators,
+            ObjectProvider<CrudWriteLifecycleListener> listeners) {
         return new AssociationWriteCoordinator(services, (service, request) -> {
             EntrypointInfo info = Arrays.stream(ClassUtils.getAllInterfacesForClass(service.getClass()))
                     .map(contract -> contract.getAnnotation(EntrypointInfo.class))
@@ -92,7 +103,7 @@ public class NocodeAutoConfiguration {
                     .orElseThrow(() -> new IllegalStateException("关联服务缺少 EntrypointInfo"));
             evaluators.getObject().check(new NocodeAuthorizationContext(info.serviceName(),
                     info.contextName(), info.resourceName(), "superCud", List.of(request)));
-        });
+        }, () -> listeners.orderedStream().toList());
     }
 
     @Bean

@@ -10,7 +10,6 @@ import org.apache.poi.ss.usermodel.VerticalAlignment;
 import org.apache.poi.xssf.usermodel.XSSFCellStyle;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Test;
-import vip.isass.framework.common.entity.EntityAssociation;
 import vip.isass.framework.common.entity.IEntity;
 import vip.isass.framework.entrypoint.annotation.ApiDoc;
 
@@ -108,12 +107,7 @@ class NocodeInitializationExcelTemplateTest {
         private transient String cache;
         @JsonIgnore
         private String ignored;
-        private Collection<TemplateEntity> children;
-
-        @Override
-        public List<EntityAssociation> associations() {
-            return List.of(EntityAssociation.many("children", TemplateEntity.class, "id", "id"));
-        }
+        private transient Collection<TemplateEntity> children;
 
         @Override
         public TemplateEntity randomEntity() {
