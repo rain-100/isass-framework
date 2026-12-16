@@ -2,6 +2,8 @@
 
 ## 4.0.0-SNAPSHOT
 
+- NoCode 实体生成补全嵌套泛型中 Map 的导入，增加集合嵌套映射的编译回归用例。
+
 - 文档：仅保留日志、路线图，规则见模块 README；业务字段解释标注 `表.字段`。
 - 基础构建：Java 25、Spring Boot 4，统一模块命名与显式自动配置；core-common 保持纯 Java。根 POM 锁定 clean 3.5.0；禁用 H2 测试与依赖。
 - 服务入口：IEntrypoint 统一元数据、参数来源、访问策略、本地与 HTTP 客户端；NoCode 和自定义用例分别路由，非幂等请求不跨协议重试。HTTP FileStream 支持二进制及源连接释放。

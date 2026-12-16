@@ -67,7 +67,7 @@ import tools.jackson.databind.JsonNode;
 </#if>
 </#list>
 <#list table.fields as field>
-<#if javaType(field)?starts_with("Map<")>
+<#if javaType(field)?matches(".*(^|[^a-zA-Z0-9_.$])Map<.*")>
 import java.util.Map;
 <#break>
 </#if>

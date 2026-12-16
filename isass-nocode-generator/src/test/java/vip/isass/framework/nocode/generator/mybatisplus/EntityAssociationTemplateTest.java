@@ -121,6 +121,8 @@ class EntityAssociationTemplateTest {
             fields.add(typedField("modify_time", "modifyTime", "Long", false));
         }
         if (entity.equals("Snapshot")) {
+            fields.add(Map.of("name", "evidence", "propertyName", "evidence", "propertyType", "JsonNode",
+                    "keyFlag", false, "comment", "取证列表", "metaInfo", Map.of("typeName", "JSON")));
             fields.add(Map.of("name", "selected_path", "propertyName", "selectedPath", "propertyType", "JsonNode",
                     "keyFlag", false, "comment", "已选路径", "metaInfo", Map.of("typeName", "JSON")));
             fields.add(Map.of("name", "choice", "propertyName", "choice", "propertyType", "Integer",
@@ -141,7 +143,8 @@ class EntityAssociationTemplateTest {
         String tableName = "test_creation_" + entity.replaceAll("([a-z])([A-Z])", "$1_$2").toLowerCase(Locale.ROOT);
         model.put("table", Map.of("name", tableName, "fields", fields));
         model.put("modelFields", entity.equals("Snapshot")
-                ? Map.of("selectedPath", EntityFieldDefinition.type("selectedPath", "List<java.net.URI>"),
+                ? Map.of("evidence", EntityFieldDefinition.type("evidence", "List<Map<String, Object>>"),
+                "selectedPath", EntityFieldDefinition.type("selectedPath", "List<java.net.URI>"),
                         "choice", EntityFieldDefinition.type("choice", "java.time.DayOfWeek"))
                 : entity.equals("SecretConfig")
                         ? Map.of("apiKey", EntityFieldDefinition.secret("apiKey")) : Map.of());
@@ -185,7 +188,8 @@ class EntityAssociationTemplateTest {
     @Test
     void qualifiedJsonElementTypesUseExplicitImports() throws Exception {
         String source = render("Snapshot", List.of(), false);
-        assertThat(source).contains("import java.net.URI;", "private List<URI> selectedPath;",
+        assertThat(source).contains("import java.util.Map;", "private List<Map<String, Object>> evidence;",
+                "import java.net.URI;", "private List<URI> selectedPath;",
                 "setSelectedPath(List<URI> selectedPath)", "import java.time.DayOfWeek;",
                 "private DayOfWeek choice;").doesNotContain("List<java.net.URI>", "setChoice(randomInteger())");
         try (URLClassLoader loader = compile(Map.of("Snapshot", source))) {
