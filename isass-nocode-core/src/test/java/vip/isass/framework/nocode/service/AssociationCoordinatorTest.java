@@ -118,6 +118,20 @@ class AssociationCoordinatorTest {
     }
 
     @Test
+    void foreignKeyCreateDoesNotRevisitNewChildAsAnExistingEntity() {
+        var details = new DetailRepository();
+        var children = new ChildService(new ChildRepository());
+        var executor = new CrudWriteExecutor(writer(List.of(children, new DetailService(details))));
+        var child = new Child(null, 2L, "child");
+        child.setDetail(new Detail(null, "new"));
+        child.markPresentProperty("detail");
+        executor.superCud(children, SuperCudReq.add(child));
+        assertEquals(1, details.rows.size());
+        assertEquals(child.getDetail().getId(), child.getDetailId());
+        assertEquals(0, details.idLookups);
+    }
+
+    @Test
     void directAssociationKeepsExplicitNullModeInsteadOfDroppingOrWideningIt() {
         ChildRepository children = new ChildRepository();
         children.rows.put(10L, new Child(10L, 1L, "old"));
@@ -662,6 +676,7 @@ class AssociationCoordinatorTest {
 
     static final class DetailRepository implements IRepository<Detail, DetailCriteria> {
         private final Map<Long, Detail> rows = new LinkedHashMap<>();
+        private int idLookups;
         private int queryCount;
 
         @Override public boolean add(Detail entity) {
@@ -686,6 +701,7 @@ class AssociationCoordinatorTest {
         }
 
         @Override public Detail getEntityById(Serializable id) {
+            idLookups++;
             return rows.get(id);
         }
 

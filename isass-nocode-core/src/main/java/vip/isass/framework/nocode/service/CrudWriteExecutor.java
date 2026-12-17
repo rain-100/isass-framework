@@ -98,7 +98,7 @@ public class CrudWriteExecutor {
         if (!firstInvocation && (associations == null || !associations.nestedInvocation())) {
             validate(request);
             validateCapabilities(service, request);
-            return execute(service, request);
+            return execute(service, request, false);
         }
         try {
             CrudWriteLifecycleContext<E, C, PK> context = new CrudWriteLifecycleContext<>(service, request);
@@ -134,7 +134,7 @@ public class CrudWriteExecutor {
                     }
                 }
                 supported.forEach(listener -> listener.beforeExecute(context));
-                context.setResult(execute(service, request));
+                context.setResult(execute(service, request, true));
                 supported.forEach(listener -> listener.afterExecute(context));
                 if (!transactionCallbacks) notifyAfterCommit(supported, context);
                 return context.result();
@@ -197,7 +197,8 @@ public class CrudWriteExecutor {
             C extends ICriteria<E, C> & IUpdateCriteria<C>
                     & IPageCriteria<E, C> & IOrderByCriteria<E, C>> SuperCudResult execute(
             ILocalCrudService<E, C, PK> service,
-            SuperCudReq<E, C, PK> request
+            SuperCudReq<E, C, PK> request,
+            boolean foreignKeysPrepared
     ) {
         if (request.isEmpty()) {
             return SuperCudResult.empty();
@@ -211,7 +212,8 @@ public class CrudWriteExecutor {
         if (!request.addEntities().isEmpty()) {
             service.prepareForInsert(request.addEntities());
             if (request.addByFields().isEmpty()) {
-                if (associations != null && associations.active()) {
+                // A generated target ID must not turn an earlier nested create into a second update.
+                if (!foreignKeysPrepared && associations != null && associations.active()) {
                     request.addEntities().forEach(entity -> associations.beforeSave(entity, true));
                 }
                 if (request.addEntities().size() == 1) {
@@ -241,7 +243,7 @@ public class CrudWriteExecutor {
             if (updateRootId != null && !repository.isPresentByCriteria(effectiveCriteria)) {
                 throw new AbsentException("关联更新的主实体未命中最终 Criteria: " + updateRootId);
             }
-            if (associations != null && associations.active()) {
+            if (!foreignKeysPrepared && associations != null && associations.active()) {
                 associations.beforeSave(entity, false, updateRootId, effectiveCriteria);
             }
             int current = onlySubmittedAssociation(entity)

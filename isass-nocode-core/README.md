@@ -5,7 +5,7 @@
 - 写入经 CrudWriteExecutor 事务与生命周期；查询经 CrudQueryExecutor。关联复用实体的单一 Map；只有本次 JSON 正文中存在的键（Java 显式调用 `submitRelated` 等登记的字段）才参与嵌套写入，且必须通过生命周期认领与鉴权。
 - `superCud` 通过 `updateCriteria.updateMode` 选择更新模式：`MERGE`（默认）增改提交的子项，空数组不动子项；`REPLACE` 移除已提交关联中未保留的旧子项，显式空数组清空该关联。两个模式都不处理省略或传 `null` 的关联；清空仍需业务允许并通过子项删除授权。
 - 清空单字段使用 updateCriteria.nullValueMode=WRITE_PRESENT_NULL，并明确提交该属性为 null；省略字段不改，默认 IGNORE_NULL 不变。嵌套修改保留此模式且各自鉴权；WRITE_NULL 仍为全业务字段置空，不能用于规避字段权限。
-- 关联可递归保存；外键目标在依赖方生命周期前保存并回填真实 ID。嵌套增改删分别经过功能授权与生命周期，ID-only 引用不重复修改。REPLACE/级联先解析实际子记录 ID，再按 ID 删除；根关联更新加事务记录锁，失败整批回滚。
+- 关联可递归保存；外键目标在依赖方生命周期前保存一次并回填真实 ID，新增回填后不会再次按修改处理。嵌套增改删分别经过功能授权与生命周期，ID-only 引用不重复修改。REPLACE/级联先解析实际子记录 ID，再按 ID 删除；根关联更新加事务记录锁，失败整批回滚。
 - `CrudWriteLifecycleListener.writeAssociations` 按实体认领原 `superCud` JSON 的同名嵌套字段；在关联鉴权与落库前解析，不被认领的字段拒绝。只接受服务端定义的类型、键和固定条件，目标操作独立授权并调用标准 Service；不接受请求决定写入表或连接键。业务可限制新增/修改/替换。级联只在主 ID 已确定和加锁后依业务规则清理，失败整笔回滚。
 - ICrudService/ILocalCrudService 的 E 仅要求 IEntity，Criteria 不强制 IIdCriteria。无主键实体支持新增、普通查询/分页/统计，以及带有效条件或 matchFields 的修改、带有效条件的删除；不允许无条件写入。
 - ID 是可选能力：getById/existsById、按 ID 修改/删除、updateAllColumns、deleteIds、ID 游标/树查询在运行时要求 IIdEntity。不支持的操作在数据库写入前明确拒绝；无主键条件删除直接执行 Criteria。loadRelated 目标去重/分页、嵌套关联写入及级联根删除仍依赖 ID，不以猜测主键代替能力校验。
